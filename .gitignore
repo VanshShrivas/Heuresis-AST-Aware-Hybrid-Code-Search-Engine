@@ -1,0 +1,17 @@
+# Heuresis per-repository index
+.heuresis/
+
+# Compiled binaries
+heuresis
+heuresis.exe
+*.exe
+*.test
+*.out
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/
+
+# Local specification notes
+heuresis_master_specification.md
