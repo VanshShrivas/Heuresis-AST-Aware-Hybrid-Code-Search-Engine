@@ -100,19 +100,17 @@ func extractGoReceiverType(methodNode *tree_sitter.Node, src []byte) string {
 		return ""
 	}
 	text := strings.TrimSpace(recv.Utf8Text(src))
-	// Example: "(s *Server)" -> "Server"
+	// Example: "(s *Server)" -> "Server", "(c *Cache[K, V])" -> "Cache"
 	text = strings.TrimPrefix(text, "(")
 	text = strings.TrimSuffix(text, ")")
+	if idx := strings.IndexByte(text, '['); idx > 0 {
+		text = text[:idx]
+	}
 	fields := strings.Fields(text)
 	if len(fields) == 0 {
 		return ""
 	}
-	last := fields[len(fields)-1]
-	last = strings.TrimPrefix(last, "*")
-	if idx := strings.IndexByte(last, '['); idx > 0 {
-		last = last[:idx]
-	}
-	return last
+	return strings.TrimPrefix(fields[len(fields)-1], "*")
 }
 
 func classifyPythonNode(node *tree_sitter.Node, kind string, src []byte, parentSymbol string) (*extractedNode, bool) {
