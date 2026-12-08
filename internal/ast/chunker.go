@@ -76,6 +76,7 @@ func ChunkSingleFile(absPath, relPath string, opts ChunkerOptions) ([]model.Chun
 }
 
 // ChunkBytes parses src using the caller-owned parser (which must NOT be shared across goroutines)
+
 // and extracts AST chunks with doc comments, large-function splitting, and SHA-256 content hashes.
 func ChunkBytes(parser *tree_sitter.Parser, spec LanguageSpec, relPath string, src []byte, opts ChunkerOptions) ([]model.Chunk, error) {
 	opts = opts.normalized()
@@ -126,7 +127,7 @@ func ChunkStream(ctx context.Context, filesCh <-chan WalkedFile, opts ChunkerOpt
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			// Each worker owns its own isolated Parser (tree-sitter parsers are NOT goroutine-safe).
+			// Each worker owns its own isolated Parser since tree-sitter parsers are NOT goroutine-safe.
 			parser := tree_sitter.NewParser()
 			defer parser.Close()
 

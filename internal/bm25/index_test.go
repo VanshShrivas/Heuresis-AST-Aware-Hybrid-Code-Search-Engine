@@ -1,0 +1,132 @@
+package bm25_test
+
+import (
+	"testing"
+
+	"github.com/heuresis/heuresis/internal/bm25"
+	"github.com/heuresis/heuresis/internal/model"
+)
+
+func TestBM25ExactAndSubwordSearch(t *testing.T) {
+	idx := bm25.NewIndex()
+
+	idx.Add(model.Chunk{
+		ID:         1,
+		FilePath:   "internal/auth/locks.go",
+		SymbolName: "reclaimOrphanedLocks",
+		SymbolKind: model.KindFunction,
+		Code:       "func reclaimOrphanedLocks() { cleanupStaleEntries() }",
+	})
+	idx.Add(model.Chunk{
+		ID:         2,
+		FilePath:   "internal/http/router.go",
+		SymbolName: "ServeHTTP",
+		SymbolKind: model.KindMethod,
+		Code:       "func (r *Router) ServeHTTP(w ResponseWriter, req *Request) {}",
+	})
+	idx.Add(model.Chunk{
+		ID:         3,
+		FilePath:   "internal/db/pool.go",
+		SymbolName: "AcquireConn",
+		SymbolKind: model.KindFunction,
+		Code:       "func AcquireConn() { /* acquires database lock */ }",
+	})
+
+	// 1. Subword query "orphaned locks" should rank Chunk 1 at #1.
+	res := idx.Search("orphaned locks", 5)
+	if len(res) == 0 || res[0].DocID != 1 {
+		t.Fatalf("expected DocID 1 first for 'orphaned locks', got %+v", res)
+	}
+
+	// 2. Exact camelCase identifier query should also rank Chunk 1 at #1.
+	resExact := idx.Search("reclaimOrphanedLocks", 5)
+	if len(resExact) == 0 || resExact[0].DocID != 1 {
+		t.Fatalf("expected DocID 1 first for exact symbol query, got %+v", resExact)
+	}
+}
+
+func TestBM25FieldBoostSymbolOverBody(t *testing.T) {
+	idx := bm25.NewIndex()
+
+	// Doc 10 mentions "hnsw" once in a body comment.
+	idx.Add(model.Chunk{
+		ID:         10,
+		FilePath:   "internal/misc/notes.go",
+		SymbolName: "HelperFunc",
+		Code:       "func HelperFunc() { /* todo: check hnsw score */ }",
+	})
+	// Doc 20 is actually named HNSWSearch inside internal/hnsw/graph.go.
+	idx.Add(model.Chunk{
+		ID:         20,
+		FilePath:   "internal/hnsw/graph.go",
+		SymbolName: "HNSWSearch",
+		Code:       "func HNSWSearch() { traverseLayers() }",
+	})
+
+	res := idx.Search("hnsw", 5)
+	if len(res) < 2 {
+		t.Fatalf("expected 2 results for 'hnsw', got %+v", res)
+	}
+	if res[0].DocID != 20 {
+		t.Fatalf("expected field-boosted DocID 20 above DocID 10, got %+v", res)
+	}
+}
+
+func TestBM25TombstoneDeleteAndCompact(t *testing.T) {
+	idx := bm25.NewIndex()
+
+	idx.Add(model.Chunk{ID: 1, FilePath: "a.go", SymbolName: "AlphaToken", Code: "func AlphaToken() {}"})
+	idx.Add(model.Chunk{ID: 2, FilePath: "b.go", SymbolName: "BetaToken", Code: "func BetaToken() {}"})
+
+	if idx.ActiveDocs() != 2 {
+		t.Fatalf("ActiveDocs = %d, want 2", idx.ActiveDocs())
+	}
+
+	// Delete Doc 1 (and call Delete twice to verify idempotency!).
+	idx.Delete(1)
+	idx.Delete(1)
+
+	if idx.ActiveDocs() != 1 || idx.TombstoneCount() != 1 {
+		t.Fatalf("after Delete(1): active=%d tombstones=%d, want 1 and 1", idx.ActiveDocs(), idx.TombstoneCount())
+	}
+
+	// Searching for Doc 1's unique term "alpha" must return 0 results.
+	if res := idx.Search("alpha", 5); len(res) != 0 {
+		t.Fatalf("expected 0 results for deleted Doc 1 unique term, got %+v", res)
+	}
+	// Searching for shared subword "AlphaToken" must only return Doc 2 (via "token"), never deleted Doc 1.
+	for _, r := range idx.Search("AlphaToken", 5) {
+		if r.DocID == 1 {
+			t.Fatalf("deleted Doc 1 leaked into search results: %+v", r)
+		}
+	}
+
+	// Searching for "BetaToken" must still find Doc 2.
+	if res := idx.Search("BetaToken", 5); len(res) != 1 || res[0].DocID != 2 {
+		t.Fatalf("expected Doc 2 after deleting Doc 1, got %+v", res)
+	}
+
+	// Compact should purge 1 tombstone and keep Doc 2 searchable.
+	purged := idx.Compact()
+	if purged != 1 || idx.TombstoneCount() != 0 || idx.TotalDocs() != 1 {
+		t.Fatalf("after Compact: purged=%d tombstones=%d total=%d", purged, idx.TombstoneCount(), idx.TotalDocs())
+	}
+	if res := idx.Search("BetaToken", 5); len(res) != 1 || res[0].DocID != 2 {
+		t.Fatalf("expected Doc 2 still searchable after Compact, got %+v", res)
+	}
+}
+
+func TestBM25EdgeCases(t *testing.T) {
+	idx := bm25.NewIndex()
+	if res := idx.Search("anything", 5); len(res) != 0 {
+		t.Fatalf("empty index should return nil/empty, got %+v", res)
+	}
+
+	idx.Add(model.Chunk{ID: 1, FilePath: "x.go", SymbolName: "FooBar", Code: "func FooBar() {}"})
+	if res := idx.Search("   ___   ", 5); len(res) != 0 {
+		t.Fatalf("punctuation-only query should return empty, got %+v", res)
+	}
+	if res := idx.Search("FooBar", 0); len(res) != 0 {
+		t.Fatalf("topK=0 should return empty, got %+v", res)
+	}
+}
