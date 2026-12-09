@@ -1,7 +1,10 @@
 package embed
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -157,4 +160,84 @@ func (c *OllamaClient) Embed(ctx context.Context, texts []string) ([][]float32, 
 		out = append(out, batchVecs...)
 	}
 	return out, nil
+}
+
+func (c *OllamaClient) embedBatchWithRetry(ctx context.Context, batch []string) ([][]float32, error) {
+	payload, err := json.Marshal(ollamaEmbedRequest{
+		Model: c.model,
+		Input: batch,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("marshal embed request: %w", err)
+	}
+
+	var lastErr error
+	for attempt := 0; attempt <= c.maxRetries; attempt++ {
+		if attempt > 0 {
+			backoff := time.Duration(attempt*100) * time.Millisecond
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(backoff):
+			}
+		}
+
+		vecs, retryable, reqErr := c.doEmbedRequest(ctx, payload, len(batch))
+		if reqErr == nil {
+			return vecs, nil
+		}
+		lastErr = reqErr
+		if !retryable || errors.Is(reqErr, context.Canceled) || errors.Is(reqErr, context.DeadlineExceeded) {
+			break
+		}
+	}
+	return nil, lastErr
+}
+
+func (c *OllamaClient) doEmbedRequest(ctx context.Context, payload []byte, expected int) ([][]float32, bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/embed", bytes.NewReader(payload))
+	if err != nil {
+		return nil, false, fmt.Errorf("build request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
+		// Connection refused / dial timeout -> wrap ErrOllamaUnavailable for offline fallback.
+		return nil, true, fmt.Errorf("%w: %v", ErrOllamaUnavailable, err)
+	}
+	defer resp.Body.Close()
+
+	body, readErr := io.ReadAll(resp.Body)
+	if readErr != nil {
+		return nil, true, fmt.Errorf("%w: read response: %v", ErrOllamaUnavailable, readErr)
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		msg := strings.TrimSpace(string(body))
+		// 5xx errors are transient and worth retrying; 404 (e.g. model not pulled) fails fast.
+		retryable := resp.StatusCode >= 500
+		return nil, retryable, fmt.Errorf("%w: status %d: %s", ErrOllamaUnavailable, resp.StatusCode, msg)
+	}
+
+	var parsed ollamaEmbedResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, false, fmt.Errorf("decode ollama response: %w", err)
+	}
+	if len(parsed.Embeddings) != expected {
+		return nil, false, fmt.Errorf("ollama returned %d embeddings for batch of %d", len(parsed.Embeddings), expected)
+	}
+
+	for _, vec := range parsed.Embeddings {
+		if len(vec) == 0 {
+			return nil, false, fmt.Errorf("%w: received zero-length vector", ErrOllamaUnavailable)
+		}
+		NormalizeL2(vec)
+		c.dim.CompareAndSwap(0, int32(len(vec)))
+	}
+
+	return parsed.Embeddings, false, nil
 }
