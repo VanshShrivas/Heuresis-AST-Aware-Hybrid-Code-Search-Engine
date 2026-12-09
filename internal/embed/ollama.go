@@ -2,6 +2,7 @@ package embed
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -118,4 +119,42 @@ func (c *OllamaClient) Available(ctx context.Context) bool {
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
 	return resp.StatusCode == http.StatusOK
+}
+
+// now implementing the embedder interface.
+// EmbedOne encodes a single text string into a normalized float32 vector.
+func (c *OllamaClient) EmbedOne(ctx context.Context, text string) ([]float32, error) {
+	vecs, err := c.Embed(ctx, []string{text})
+	if err != nil {
+		return nil, err
+	}
+	if len(vecs) == 0 {
+		return nil, fmt.Errorf("%w: empty embedding response", ErrOllamaUnavailable)
+	}
+	return vecs[0], nil
+}
+
+// Embed splits texts into fixed-size batches, calls POST /api/embed, and L2-normalizes each vector.
+func (c *OllamaClient) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	if len(texts) == 0 {
+		return nil, nil
+	}
+
+	out := make([][]float32, 0, len(texts))
+	for start := 0; start < len(texts); start += c.batchSize {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		end := start + c.batchSize
+		if end > len(texts) {
+			end = len(texts)
+		}
+
+		batchVecs, err := c.embedBatchWithRetry(ctx, texts[start:end])
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, batchVecs...)
+	}
+	return out, nil
 }
