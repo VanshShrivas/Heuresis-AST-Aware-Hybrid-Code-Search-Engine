@@ -1,0 +1,310 @@
+package search_test
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/heuresis/heuresis/internal/embed"
+	"github.com/heuresis/heuresis/internal/model"
+	"github.com/heuresis/heuresis/internal/search"
+)
+
+type countingEmbedder struct {
+	*embed.MockEmbedder
+	embeddedTexts atomic.Int64
+}
+
+func (c *countingEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	vecs, err := c.MockEmbedder.Embed(ctx, texts)
+	if err == nil {
+		c.embeddedTexts.Add(int64(len(texts)))
+	}
+	return vecs, err
+}
+
+func (c *countingEmbedder) EmbedOne(ctx context.Context, text string) ([]float32, error) {
+	return c.MockEmbedder.EmbedOne(ctx, text)
+}
+
+func TestHybridLexicalSemanticAndFilters(t *testing.T) {
+	tmp := t.TempDir()
+	writeRepoFile(t, tmp, "internal/auth/locks.go", `package auth
+
+// ReclaimOrphanedLocks purges stale session locks from crashed workers.
+func ReclaimOrphanedLocks() int {
+	return purgeStaleLocks()
+}
+
+func VerifySignature(token string) bool {
+	return token != ""
+}
+`)
+	writeRepoFile(t, tmp, "scripts/cleanup.py", `class SessionCleaner:
+    def evict_expired_sessions(self):
+        return "cleaned"
+`)
+	writeRepoFile(t, tmp, "web/button.ts", `export function renderPrimaryButton(label: string): string {
+  return "<button>" + label + "</button>";
+}
+`)
+
+	eng := search.NewEngine(embed.NewMockEmbedder(64), search.EngineConfig{
+		WorkspacePath: tmp,
+	})
+
+	ctx := context.Background()
+	rep, err := eng.IndexWorkspace(ctx, false)
+	if err != nil {
+		t.Fatalf("IndexWorkspace failed: %v", err)
+	}
+	if rep.FilesIndexed != 3 || rep.ChunksTotal < 5 || rep.EmbeddingOffline {
+		t.Fatalf("unexpected report: %+v", rep)
+	}
+
+	// 1. Hybrid search should rank ReclaimOrphanedLocks #1 with both BM25 & Vector scores.
+	res, mode, err := eng.Search(ctx, "orphaned locks cleanup", 5, model.ModeHybrid, model.SearchFilter{})
+	if err != nil {
+		t.Fatalf("hybrid search failed: %v", err)
+	}
+	if mode != model.ModeHybrid || len(res) == 0 {
+		t.Fatalf("mode=%s len=%d", mode, len(res))
+	}
+	if res[0].Chunk.SymbolName != "ReclaimOrphanedLocks" {
+		t.Fatalf("expected ReclaimOrphanedLocks at #1, got %s", res[0].Chunk.SymbolName)
+	}
+	if res[0].BM25Score <= 0 || res[0].VectorScore <= 0 || res[0].RRFScore <= 0 {
+		t.Fatalf("expected positive BM25, Vector, and RRF scores, got %+v", res[0])
+	}
+
+	// 2. Language filter restricts strictly to Python.
+	pyRes, _, err := eng.Search(ctx, "session", 5, model.ModeHybrid, model.SearchFilter{Language: "python"})
+	if err != nil || len(pyRes) == 0 {
+		t.Fatalf("python filtered search failed: len=%d err=%v", len(pyRes), err)
+	}
+	for _, r := range pyRes {
+		if r.Chunk.Language != "python" {
+			t.Fatalf("non-python chunk leaked past filter: %+v", r.Chunk)
+		}
+	}
+
+	// 3. PathPrefix + FileGlob + SymbolKind filters.
+	goRes, _, err := eng.Search(ctx, "locks", 5, model.ModeLexical, model.SearchFilter{
+		PathPrefix: "internal/auth",
+		FileGlob:   "*.go",
+		SymbolKind: model.KindFunction,
+	})
+	if err != nil || len(goRes) == 0 || goRes[0].Chunk.SymbolName != "ReclaimOrphanedLocks" {
+		t.Fatalf("combined filter mismatch: res=%+v err=%v", goRes, err)
+	}
+	for _, r := range goRes {
+		if r.Chunk.Language != "go" || r.Chunk.SymbolKind != model.KindFunction {
+			t.Fatalf("chunk violated combined filter: %+v", r.Chunk)
+		}
+	}
+
+	// 4. Semantic-only mode works independently.
+	semRes, semMode, err := eng.Search(ctx, "render button", 3, model.ModeSemantic, model.SearchFilter{})
+	if err != nil || semMode != model.ModeSemantic || len(semRes) == 0 {
+		t.Fatalf("semantic search failed: mode=%s len=%d err=%v", semMode, len(semRes), err)
+	}
+	if semRes[0].Chunk.SymbolName != "renderPrimaryButton" {
+		t.Fatalf("expected renderPrimaryButton at #1 in semantic mode, got %s", semRes[0].Chunk.SymbolName)
+	}
+}
+
+func TestSHA256DiffReusesEmbeddingsAndPatchFile(t *testing.T) {
+	tmp := t.TempDir()
+	authPath := writeRepoFile(t, tmp, "auth.go", `package auth
+
+func KeepMeUnchanged() int { return 1 }
+
+func OldTokenValidator() bool { return true }
+`)
+
+	ce := &countingEmbedder{MockEmbedder: embed.NewMockEmbedder(64)}
+	eng := search.NewEngine(ce, search.EngineConfig{WorkspacePath: tmp})
+	ctx := context.Background()
+
+	// Cold index embeds both functions.
+	rep1, err := eng.IndexWorkspace(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep1.ChunksEmbedded != 2 || rep1.ChunksReused != 0 {
+		t.Fatalf("cold index report: %+v", rep1)
+	}
+
+	// Re-index with zero changes -> 100% SHA-256 vector reuse, 0 new Embed calls.
+	rep2, err := eng.IndexWorkspace(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep2.ChunksReused != 2 || rep2.ChunksEmbedded != 0 {
+		t.Fatalf("expected 100%% reuse on unchanged re-index, got %+v", rep2)
+	}
+
+	// Edit ONLY the second function and call PatchFile.
+	writeRepoFile(t, tmp, "auth.go", `package auth
+
+func KeepMeUnchanged() int { return 1 }
+
+func BrandNewSessionAuditor() bool { return false }
+`)
+	beforeCalls := ce.embeddedTexts.Load()
+	patchRep, err := eng.PatchFile(ctx, authPath, "auth.go")
+	if err != nil {
+		t.Fatalf("PatchFile failed: %v", err)
+	}
+	if patchRep.ChunksUnchanged != 1 || patchRep.ChunksAdded != 1 || patchRep.ChunksDeleted != 1 {
+		t.Fatalf("unexpected PatchReport: %+v", patchRep)
+	}
+	if ce.embeddedTexts.Load()-beforeCalls != 1 {
+		t.Fatalf("expected exactly 1 newly embedded chunk, got %d", ce.embeddedTexts.Load()-beforeCalls)
+	}
+
+	// Old symbol must be gone; new symbol must be immediately searchable.
+	oldRes, _, _ := eng.Search(ctx, "OldTokenValidator", 5, model.ModeLexical, model.SearchFilter{})
+	for _, r := range oldRes {
+		if r.Chunk.SymbolName == "OldTokenValidator" {
+			t.Fatal("stale OldTokenValidator leaked after PatchFile")
+		}
+	}
+	newRes, _, _ := eng.Search(ctx, "BrandNewSessionAuditor", 5, model.ModeHybrid, model.SearchFilter{})
+	if len(newRes) == 0 || newRes[0].Chunk.SymbolName != "BrandNewSessionAuditor" {
+		t.Fatalf("expected BrandNewSessionAuditor after PatchFile, got %+v", newRes)
+	}
+}
+
+func TestOfflineFallbackToLexical(t *testing.T) {
+	tmp := t.TempDir()
+	writeRepoFile(t, tmp, "main.go", "package main\nfunc ComputeChecksums() int { return 7 }\n")
+
+	mock := embed.NewMockEmbedder(64)
+	mock.SetAvailable(false) // simulate Ollama stopped / uninstalled
+
+	eng := search.NewEngine(mock, search.EngineConfig{WorkspacePath: tmp})
+	ctx := context.Background()
+
+	rep, err := eng.IndexWorkspace(ctx, false)
+	if err != nil {
+		t.Fatalf("offline IndexWorkspace should not crash, got: %v", err)
+	}
+	if !rep.EmbeddingOffline {
+		t.Fatal("expected EmbeddingOffline == true")
+	}
+
+	res, effectiveMode, err := eng.Search(ctx, "ComputeChecksums", 5, model.ModeHybrid, model.SearchFilter{})
+	if err != nil {
+		t.Fatalf("offline hybrid Search should fall back cleanly, got: %v", err)
+	}
+	if effectiveMode != model.ModeLexical {
+		t.Fatalf("expected fallback mode=lexical, got %s", effectiveMode)
+	}
+	if len(res) != 1 || res[0].Chunk.SymbolName != "ComputeChecksums" {
+		t.Fatalf("unexpected fallback results: %+v", res)
+	}
+}
+
+func TestLRUCacheHitAndInvalidation(t *testing.T) {
+	tmp := t.TempDir()
+	filePath := writeRepoFile(t, tmp, "math.go", "package m\nfunc FastDotProduct() {}\n")
+
+	eng := search.NewEngine(embed.NewMockEmbedder(64), search.EngineConfig{WorkspacePath: tmp})
+	ctx := context.Background()
+	if _, err := eng.IndexWorkspace(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// First search -> miss; second identical search -> hit.
+	_, _, _ = eng.Search(ctx, "FastDotProduct", 5, model.ModeHybrid, model.SearchFilter{})
+	_, _, _ = eng.Search(ctx, "FastDotProduct", 5, model.ModeHybrid, model.SearchFilter{})
+
+	st := eng.Stats()
+	if st.CacheMisses != 1 || st.CacheHits != 1 {
+		t.Fatalf("expected 1 miss and 1 hit, got misses=%d hits=%d", st.CacheMisses, st.CacheHits)
+	}
+
+	// PatchFile must invalidate the result cache so stale results aren't returned.
+	writeRepoFile(t, tmp, "math.go", "package m\nfunc ReplacedVectorOp() {}\n")
+	if _, err := eng.PatchFile(ctx, filePath, "math.go"); err != nil {
+		t.Fatal(err)
+	}
+	res, _, _ := eng.Search(ctx, "FastDotProduct", 5, model.ModeLexical, model.SearchFilter{})
+	if len(res) != 0 {
+		t.Fatalf("expected cache invalidation after PatchFile, got stale %+v", res)
+	}
+}
+
+func TestGetSymbolContext(t *testing.T) {
+	tmp := t.TempDir()
+	writeRepoFile(t, tmp, "cache.py", `class TokenStore:
+    def evict(self):
+        return True
+
+    def lookup(self, key):
+        return None
+`)
+
+	eng := search.NewEngine(embed.NewMockEmbedder(64), search.EngineConfig{WorkspacePath: tmp})
+	if _, err := eng.IndexWorkspace(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+
+	sc, ok := eng.GetSymbolContext("evict", "cache.py")
+	if !ok {
+		t.Fatal("expected to find symbol evict")
+	}
+	if sc.Chunk.SymbolKind != model.KindMethod || sc.ParentChunk == nil || sc.ParentChunk.SymbolName != "TokenStore" {
+		t.Fatalf("expected ParentChunk=TokenStore, got %+v", sc)
+	}
+}
+
+func TestConcurrentSearchAndPatchRace(t *testing.T) {
+	tmp := t.TempDir()
+	p := writeRepoFile(t, tmp, "worker.go", "package w\nfunc ProcessJob() int { return 1 }\n")
+
+	eng := search.NewEngine(embed.NewMockEmbedder(32), search.EngineConfig{WorkspacePath: tmp})
+	ctx := context.Background()
+	if _, err := eng.IndexWorkspace(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	// 12 concurrent readers hammering Search & Stats under RLock.
+	for r := 0; r < 12; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				_, _, _ = eng.Search(ctx, "ProcessJob", 5, model.ModeHybrid, model.SearchFilter{})
+				_ = eng.Stats()
+			}
+		}()
+	}
+	// 1 concurrent writer patching the file repeatedly.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 10; i++ {
+			writeRepoFile(t, tmp, "worker.go", "package w\nfunc ProcessJob() int { return "+string(rune('0'+i))+" }\n")
+			_, _ = eng.PatchFile(ctx, p, "worker.go")
+		}
+	}()
+	wg.Wait()
+}
+
+func writeRepoFile(t *testing.T, root, rel, content string) string {
+	t.Helper()
+	full := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return full
+}
