@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -232,6 +234,78 @@ func (e *Engine) Search(
 		e.resultCache.Put(cacheKey, stored)
 	}
 	return results, effectiveMode, nil
+}
+
+// GetSymbolContext locates a symbol by name (and optional file path) along with its
+// enclosing parent class/struct and sibling symbol names in the same file.
+func (e *Engine) GetSymbolContext(symbolName, filePath string) (SymbolContext, bool) {
+	symbolName = strings.TrimSpace(symbolName)
+	filePath = filepath.ToSlash(strings.TrimSpace(filePath))
+	if symbolName == "" {
+		return SymbolContext{}, false
+	}
+
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	var (
+		exactMatch *model.Chunk
+		ciMatch    *model.Chunk
+	)
+
+	checkChunk := func(ch model.Chunk) {
+		if ch.Deleted {
+			return
+		}
+		if filePath != "" && ch.FilePath != filePath && !strings.HasSuffix(ch.FilePath, "/"+filePath) {
+			return
+		}
+		if ch.SymbolName == symbolName && exactMatch == nil {
+			c := ch
+			exactMatch = &c
+		} else if strings.EqualFold(ch.SymbolName, symbolName) && ciMatch == nil {
+			c := ch
+			ciMatch = &c
+		}
+	}
+
+	if filePath != "" {
+		if ids, ok := e.fileChunks[filePath]; ok {
+			for _, id := range ids {
+				checkChunk(e.chunks[id])
+			}
+		}
+	}
+	if exactMatch == nil && ciMatch == nil {
+		for _, ch := range e.chunks {
+			checkChunk(ch)
+		}
+	}
+
+	chosen := exactMatch
+	if chosen == nil {
+		chosen = ciMatch
+	}
+	if chosen == nil {
+		return SymbolContext{}, false
+	}
+
+	sc := SymbolContext{Chunk: *chosen}
+	if ids, ok := e.fileChunks[chosen.FilePath]; ok {
+		for _, id := range ids {
+			other, ok := e.chunks[id]
+			if !ok || other.Deleted || other.ID == chosen.ID {
+				continue
+			}
+			sc.SiblingSymbols = append(sc.SiblingSymbols, other.SymbolName)
+			if chosen.ParentSymbol != "" && other.SymbolName == chosen.ParentSymbol && sc.ParentChunk == nil {
+				p := other
+				sc.ParentChunk = &p
+			}
+		}
+		sort.Strings(sc.SiblingSymbols)
+	}
+	return sc, true
 }
 
 func buildResultCacheKey(query string, topK int, mode model.SearchMode, f model.SearchFilter) string {
