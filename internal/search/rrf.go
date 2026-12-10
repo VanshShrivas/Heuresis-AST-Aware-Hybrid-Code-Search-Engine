@@ -1,0 +1,189 @@
+package search
+
+import (
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/heuresis/heuresis/internal/bm25"
+	"github.com/heuresis/heuresis/internal/hnsw"
+	"github.com/heuresis/heuresis/internal/model"
+)
+
+const (
+	DefaultRRFK         = 60.0
+	DefaultBM25Weight   = 1.0
+	DefaultVectorWeight = 1.0
+)
+
+// RRFConfig controls Reciprocal Rank Fusion smoothing and per-retriever weights.
+type RRFConfig struct {
+	K            float64
+	BM25Weight   float64
+	VectorWeight float64
+}
+
+func (c RRFConfig) normalized() RRFConfig {
+	if c.K <= 0 {
+		c.K = DefaultRRFK
+	}
+	if c.BM25Weight <= 0 {
+		c.BM25Weight = DefaultBM25Weight
+	}
+	if c.VectorWeight <= 0 {
+		c.VectorWeight = DefaultVectorWeight
+	}
+	return c
+}
+
+// FuseRRF merges ranked BM25 and HNSW candidate lists using Reciprocal Rank Fusion,
+// applies metadata filters, and returns up to topK SearchResults sorted by descending RRF score.
+func FuseRRF(
+	bm25Hits []bm25.ScoredDoc,
+	hnswHits []hnsw.SearchHit,
+	lookup func(model.ChunkID) (model.Chunk, bool),
+	filter model.SearchFilter,
+	topK int,
+	cfg RRFConfig,
+) []model.SearchResult {
+	if topK <= 0 || (len(bm25Hits) == 0 && len(hnswHits) == 0) {
+		return nil
+	}
+	cfg = cfg.normalized()
+
+	type accum struct {
+		chunk     model.Chunk
+		bm25Score float64
+		vecScore  float64
+		rrfScore  float64
+	}
+
+	merged := make(map[model.ChunkID]*accum, len(bm25Hits)+len(hnswHits))
+
+	// Rank positions are 1-based: RRF(d) += weight / (k + rank).
+	for rank, hit := range bm25Hits {
+		ch, ok := lookup(hit.DocID)
+		if !ok || ch.Deleted || !MatchesFilter(ch, filter) {
+			continue
+		}
+		a, exists := merged[hit.DocID]
+		if !exists {
+			a = &accum{chunk: ch}
+			merged[hit.DocID] = a
+		}
+		a.bm25Score = hit.Score
+		a.rrfScore += cfg.BM25Weight / (cfg.K + float64(rank+1))
+	}
+
+	for rank, hit := range hnswHits {
+		ch, ok := lookup(hit.DocID)
+		if !ok || ch.Deleted || !MatchesFilter(ch, filter) {
+			continue
+		}
+		a, exists := merged[hit.DocID]
+		if !exists {
+			a = &accum{chunk: ch}
+			merged[hit.DocID] = a
+		}
+		a.vecScore = float64(hit.Similarity)
+		a.rrfScore += cfg.VectorWeight / (cfg.K + float64(rank+1))
+	}
+
+	if len(merged) == 0 {
+		return nil
+	}
+
+	results := make([]model.SearchResult, 0, len(merged))
+	for _, a := range merged {
+		results = append(results, model.SearchResult{
+			Chunk:       a.chunk,
+			BM25Score:   a.bm25Score,
+			VectorScore: a.vecScore,
+			RRFScore:    a.rrfScore,
+		})
+	}
+
+	sort.Slice(results, func(i, j int) bool {
+		if results[i].RRFScore == results[j].RRFScore {
+			return results[i].Chunk.ID < results[j].Chunk.ID
+		}
+		return results[i].RRFScore > results[j].RRFScore
+	})
+
+	if len(results) > topK {
+		results = results[:topK]
+	}
+	return results
+}
+
+// HasFilter reports whether any metadata filter field is set.
+func HasFilter(f model.SearchFilter) bool {
+	return f.Language != "" || f.PathPrefix != "" || f.FileGlob != "" || f.SymbolKind != ""
+}
+
+// MatchesFilter returns true when ch satisfies every non-empty constraint in f.
+func MatchesFilter(ch model.Chunk, f model.SearchFilter) bool {
+	if f.Language != "" && !strings.EqualFold(ch.Language, strings.TrimSpace(f.Language)) {
+		return false
+	}
+	if f.SymbolKind != "" && !strings.EqualFold(string(ch.SymbolKind), strings.TrimSpace(string(f.SymbolKind))) {
+		return false
+	}
+	if f.PathPrefix != "" {
+		prefix := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(f.PathPrefix)), "./")
+		filePath := filepath.ToSlash(ch.FilePath)
+		if !strings.HasPrefix(filePath, prefix) {
+			return false
+		}
+	}
+	if f.FileGlob != "" {
+		glob := filepath.ToSlash(strings.TrimSpace(f.FileGlob))
+		filePath := filepath.ToSlash(ch.FilePath)
+		if !matchFileGlob(glob, filePath) {
+			return false
+		}
+	}
+	return true
+}
+
+func matchFileGlob(pattern, target string) bool {
+	if !strings.Contains(pattern, "/") {
+		ok, _ := path.Match(pattern, path.Base(target))
+		return ok
+	}
+	if strings.Contains(pattern, "**") {
+		return matchGlobSegs(strings.Split(pattern, "/"), strings.Split(target, "/"))
+	}
+	ok, _ := path.Match(pattern, target)
+	return ok
+}
+
+func matchGlobSegs(pat, tgt []string) bool {
+	for len(pat) > 0 {
+		if pat[0] == "**" {
+			for len(pat) > 1 && pat[1] == "**" {
+				pat = pat[1:]
+			}
+			if len(pat) == 1 {
+				return true
+			}
+			for i := 0; i <= len(tgt); i++ {
+				if matchGlobSegs(pat[1:], tgt[i:]) {
+					return true
+				}
+			}
+			return false
+		}
+		if len(tgt) == 0 {
+			return false
+		}
+		ok, _ := path.Match(pat[0], tgt[0])
+		if !ok {
+			return false
+		}
+		pat = pat[1:]
+		tgt = tgt[1:]
+	}
+	return len(tgt) == 0
+}
