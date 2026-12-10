@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"time"
 
 	"github.com/heuresis/heuresis/internal/ast"
@@ -143,4 +144,203 @@ func (e *Engine) IndexWorkspace(ctx context.Context, force bool) (IndexReport, e
 		EmbeddingOffline: embeddingOffline,
 		Elapsed:          time.Since(start),
 	}, nil
+}
+
+// PatchFile incrementally re-parses and patches a single modified/created file.
+// AST parsing and Ollama embedding execute outside the write lock; Lock() is held
+// only for microseconds while tombstoning stale chunks and inserting new ones.
+func (e *Engine) PatchFile(ctx context.Context, absPath, relPath string) (PatchReport, error) {
+	start := time.Now()
+	relPath = filepath.ToSlash(relPath)
+
+	parsed, err := ast.ChunkSingleFile(absPath, relPath, e.cfg.Chunker)
+	if err != nil {
+		return PatchReport{}, err
+	}
+
+	e.mu.RLock()
+	oldIDs := append([]model.ChunkID(nil), e.fileChunks[relPath]...)
+	oldByHash := make(map[[32]byte]model.ChunkID, len(oldIDs))
+	for _, id := range oldIDs {
+		if ch, ok := e.chunks[id]; ok && !ch.Deleted {
+			oldByHash[ch.ContentHash] = id
+		}
+	}
+
+	newByHash := make(map[[32]byte]struct{}, len(parsed))
+	for _, ch := range parsed {
+		newByHash[ch.ContentHash] = struct{}{}
+	}
+
+	type insertItem struct {
+		chunk model.Chunk
+		vec   []float32
+	}
+	var (
+		keptIDs      []model.ChunkID
+		toInsert     []insertItem
+		toEmbedPos   []int
+		toEmbedTexts []string
+		unchanged    int
+	)
+
+	for _, ch := range parsed {
+		if existingID, ok := oldByHash[ch.ContentHash]; ok {
+			keptIDs = append(keptIDs, existingID)
+			unchanged++
+			continue
+		}
+		var cachedVec []float32
+		if otherID, ok := e.hashToID[ch.ContentHash]; ok {
+			if v, hasVec := e.hnswGraph.VectorForID(otherID); hasVec {
+				cachedVec = v
+			}
+		}
+		pos := len(toInsert)
+		toInsert = append(toInsert, insertItem{chunk: ch, vec: cachedVec})
+		if len(cachedVec) == 0 {
+			toEmbedPos = append(toEmbedPos, pos)
+			toEmbedTexts = append(toEmbedTexts, ch.EnrichedText)
+		}
+	}
+
+	var staleIDs []model.ChunkID
+	for _, id := range oldIDs {
+		if ch, ok := e.chunks[id]; ok && !ch.Deleted {
+			if _, stillPresent := newByHash[ch.ContentHash]; !stillPresent {
+				staleIDs = append(staleIDs, id)
+			}
+		}
+	}
+	e.mu.RUnlock()
+
+	if len(staleIDs) == 0 && len(toInsert) == 0 {
+		return PatchReport{
+			RelPath:         relPath,
+			ChunksUnchanged: unchanged,
+			Elapsed:         time.Since(start),
+		}, nil
+	}
+
+	embeddingOffline := false
+	if len(toEmbedTexts) > 0 {
+		vecs, embedErr := e.embedder.Embed(ctx, toEmbedTexts)
+		if embedErr != nil {
+			if errors.Is(embedErr, embed.ErrOllamaUnavailable) {
+				embeddingOffline = true
+			} else {
+				return PatchReport{}, fmt.Errorf("embed patched file %s: %w", relPath, embedErr)
+			}
+		} else {
+			for i, pos := range toEmbedPos {
+				toInsert[pos].vec = vecs[i]
+			}
+		}
+	}
+
+	e.mu.Lock()
+	for _, id := range staleIDs {
+		if ch, ok := e.chunks[id]; ok && !ch.Deleted {
+			ch.Deleted = true
+			e.chunks[id] = ch
+			if curID, match := e.hashToID[ch.ContentHash]; match && curID == id {
+				delete(e.hashToID, ch.ContentHash)
+			}
+			e.bm25Idx.Delete(id)
+			e.hnswGraph.Delete(id)
+		}
+	}
+
+	updatedFileIDs := keptIDs
+	for _, item := range toInsert {
+		ch := item.chunk
+		ch.ID = e.nextID
+		e.nextID++
+
+		e.chunks[ch.ID] = ch
+		e.hashToID[ch.ContentHash] = ch.ID
+		e.bm25Idx.Add(ch)
+		if len(item.vec) > 0 {
+			_ = e.hnswGraph.Insert(ch.ID, item.vec)
+		}
+		updatedFileIDs = append(updatedFileIDs, ch.ID)
+	}
+
+	if len(updatedFileIDs) == 0 {
+		delete(e.fileChunks, relPath)
+	} else {
+		e.fileChunks[relPath] = updatedFileIDs
+	}
+
+	compacted := e.maybeCompactLocked()
+	if e.hnswGraph.ActiveCount() > 0 && !embeddingOffline {
+		e.activeMode = model.ModeHybrid
+	} else if e.hnswGraph.ActiveCount() == 0 {
+		e.activeMode = model.ModeLexical
+	}
+	e.lastSync = time.Now()
+	e.resultCache.Clear()
+	e.mu.Unlock()
+
+	return PatchReport{
+		RelPath:          relPath,
+		ChunksUnchanged:  unchanged,
+		ChunksAdded:      len(toInsert),
+		ChunksDeleted:    len(staleIDs),
+		Compacted:        compacted,
+		EmbeddingOffline: embeddingOffline,
+		Elapsed:          time.Since(start),
+	}, nil
+}
+
+// DeleteFile tombstones every active chunk belonging to relPath and invalidates the result cache.
+func (e *Engine) DeleteFile(relPath string) int {
+	relPath = filepath.ToSlash(relPath)
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	ids := e.fileChunks[relPath]
+	if len(ids) == 0 {
+		return 0
+	}
+
+	deleted := 0
+	for _, id := range ids {
+		if ch, ok := e.chunks[id]; ok && !ch.Deleted {
+			ch.Deleted = true
+			e.chunks[id] = ch
+			if curID, match := e.hashToID[ch.ContentHash]; match && curID == id {
+				delete(e.hashToID, ch.ContentHash)
+			}
+			e.bm25Idx.Delete(id)
+			e.hnswGraph.Delete(id)
+			deleted++
+		}
+	}
+	delete(e.fileChunks, relPath)
+	e.maybeCompactLocked()
+	e.lastSync = time.Now()
+	e.resultCache.Clear()
+	return deleted
+}
+
+func (e *Engine) maybeCompactLocked() bool {
+	compacted := false
+	if e.bm25Idx.TombstoneRatio() > e.cfg.CompactThreshold {
+		e.bm25Idx.Compact()
+		compacted = true
+	}
+	if e.hnswGraph.TombstoneRatio() > e.cfg.CompactThreshold {
+		e.hnswGraph.Compact()
+		compacted = true
+	}
+	if compacted {
+		for id, ch := range e.chunks {
+			if ch.Deleted {
+				delete(e.chunks, id)
+			}
+		}
+	}
+	return compacted
 }
