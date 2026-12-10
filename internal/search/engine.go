@@ -1,8 +1,14 @@
 package search
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 
 	"github.com/heuresis/heuresis/internal/ast"
 	"github.com/heuresis/heuresis/internal/bm25"
@@ -122,6 +128,120 @@ func NewEngine(embedder embed.Embedder, cfg EngineConfig) *Engine {
 		resultCache:    cache.New[string, []model.SearchResult](cfg.ResultCacheSize),
 		queryVecCache:  cache.New[string, []float32](cfg.QueryVecCacheSize),
 	}
+}
+
+// Search executes hybrid (BM25 + HNSW + RRF), lexical-only, or semantic-only search.
+// Returns the ranked results, the effective SearchMode actually used (which may degrade
+// from hybrid -> lexical when Ollama/vectors are unavailable), and any error.
+func (e *Engine) Search(
+	ctx context.Context,
+	query string,
+	topK int,
+	mode model.SearchMode,
+	filter model.SearchFilter,
+) ([]model.SearchResult, model.SearchMode, error) {
+	query = strings.TrimSpace(query)
+	if query == "" || topK <= 0 {
+		return nil, mode, nil
+	}
+	if mode == "" {
+		mode = model.ModeHybrid
+	}
+
+	e.mu.RLock()
+	hasVectors := e.hnswGraph.ActiveCount() > 0
+	e.mu.RUnlock()
+
+	effectiveMode := mode
+	if mode == model.ModeHybrid && !hasVectors {
+		effectiveMode = model.ModeLexical
+	} else if mode == model.ModeSemantic && !hasVectors {
+		return nil, model.ModeSemantic, fmt.Errorf("%w: no vector embeddings indexed (run heuresis index with Ollama running)", embed.ErrOllamaUnavailable)
+	}
+
+	cacheKey := buildResultCacheKey(query, topK, effectiveMode, filter)
+	if cached, ok := e.resultCache.Get(cacheKey); ok {
+		out := make([]model.SearchResult, len(cached))
+		copy(out, cached)
+		return out, effectiveMode, nil
+	}
+
+	// Obtain query embedding outside RLock so HTTP latency never blocks index writers.
+	var queryVec []float32
+	if effectiveMode == model.ModeHybrid || effectiveMode == model.ModeSemantic {
+		if vec, ok := e.queryVecCache.Get(query); ok {
+			queryVec = vec
+		} else {
+			vec, err := e.embedder.EmbedOne(ctx, query)
+			if err != nil {
+				if errors.Is(err, embed.ErrOllamaUnavailable) && effectiveMode == model.ModeHybrid {
+					effectiveMode = model.ModeLexical
+				} else {
+					return nil, effectiveMode, err
+				}
+			} else {
+				queryVec = vec
+				e.queryVecCache.Put(query, vec)
+			}
+		}
+	}
+
+	// Oversample candidates so post-retrieval metadata filtering still fills topK.
+	candidateK := topK * 5
+	if candidateK < 50 {
+		candidateK = 50
+	}
+	if HasFilter(filter) && candidateK < 200 {
+		candidateK = 200
+	}
+
+	qCtx, cancel := context.WithTimeout(ctx, e.cfg.QueryTimeout)
+	defer cancel()
+
+	e.mu.RLock()
+	var (
+		bm25Hits []bm25.ScoredDoc
+		vecHits  []hnsw.SearchHit
+	)
+	g, _ := errgroup.WithContext(qCtx)
+
+	if effectiveMode == model.ModeHybrid || effectiveMode == model.ModeLexical {
+		g.Go(func() error {
+			bm25Hits = e.bm25Idx.Search(query, candidateK)
+			return nil
+		})
+	}
+	if (effectiveMode == model.ModeHybrid || effectiveMode == model.ModeSemantic) && len(queryVec) > 0 {
+		g.Go(func() error {
+			vecHits = e.hnswGraph.Search(queryVec, candidateK, 0)
+			return nil
+		})
+	}
+	_ = g.Wait()
+
+	lookup := func(id model.ChunkID) (model.Chunk, bool) {
+		ch, ok := e.chunks[id]
+		return ch, ok
+	}
+	results := FuseRRF(bm25Hits, vecHits, lookup, filter, topK, e.cfg.RRF)
+	e.mu.RUnlock()
+
+	if len(results) > 0 {
+		stored := make([]model.SearchResult, len(results))
+		copy(stored, results)
+		e.resultCache.Put(cacheKey, stored)
+	}
+	return results, effectiveMode, nil
+}
+
+func buildResultCacheKey(query string, topK int, mode model.SearchMode, f model.SearchFilter) string {
+	return fmt.Sprintf("%s|%d|%s|%s|%s|%s|%s",
+		query, topK, mode,
+		strings.ToLower(f.Language),
+		f.PathPrefix,
+		f.FileGlob,
+		strings.ToLower(string(f.SymbolKind)),
+	)
 }
 
 // SetIndexSizeBytes records the persisted .heuresis/index.bin byte size for Stats().
