@@ -1,0 +1,219 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/heuresis/heuresis/internal/embed"
+	"github.com/heuresis/heuresis/internal/model"
+)
+
+func startFakeOllama(t *testing.T) *httptest.Server {
+	t.Helper()
+	mock := embed.NewMockEmbedder(16)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/tags":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"models":[{"name":"qwen3-embedding:0.6b"}]}`))
+		case "/api/embed":
+			var req struct {
+				Input []string `json:"input"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			vecs, err := mock.Embed(r.Context(), req.Input)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"embeddings": vecs})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func execCLI(t *testing.T, ctx context.Context, stdin string, args ...string) (string, error) {
+	t.Helper()
+	cmd := newRootCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	if stdin != "" {
+		cmd.SetIn(strings.NewReader(stdin))
+	}
+	cmd.SetArgs(args)
+	err := cmd.ExecuteContext(ctx)
+	return out.String(), err
+}
+
+func TestCLIIndexSearchAndStatsEndToEnd(t *testing.T) {
+	srv := startFakeOllama(t)
+
+	repo := t.TempDir()
+	subDir := filepath.Join(repo, "pkg", "auth")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	src := `package auth
+
+// VerifyToken validates a JWT bearer signature.
+func VerifyToken(token string) bool {
+	return len(token) > 10
+}
+
+type TokenClaims struct {
+	Subject string
+}
+`
+	if err := os.WriteFile(filepath.Join(subDir, "jwt.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := execCLI(t, context.Background(), "", "--no-color", "--ollama-url", srv.URL, "index", repo)
+	if err != nil {
+		t.Fatalf("index failed: %v\noutput: %s", err, out)
+	}
+	if !strings.Contains(out, "hybrid") {
+		t.Fatalf("expected hybrid mode in index output, got:\n%s", out)
+	}
+
+	// Upward discovery from nested subdirectory + --kind filter + --json output.
+	searchOut, err := execCLI(t, context.Background(), "",
+		"--no-color", "--ollama-url", srv.URL,
+		"search", "VerifyToken bearer", "--path", subDir, "--kind", "function", "--json",
+	)
+	if err != nil {
+		t.Fatalf("search failed: %v\noutput: %s", err, searchOut)
+	}
+	var payload struct {
+		Mode    model.SearchMode     `json:"mode"`
+		Results []model.SearchResult `json:"results"`
+	}
+	if err := json.Unmarshal([]byte(searchOut), &payload); err != nil {
+		t.Fatalf("unmarshal search json: %v\nraw: %s", err, searchOut)
+	}
+	if payload.Mode != model.ModeHybrid {
+		t.Fatalf("mode = %q, want %q", payload.Mode, model.ModeHybrid)
+	}
+	if len(payload.Results) == 0 || payload.Results[0].Chunk.SymbolName != "VerifyToken" {
+		t.Fatalf("unexpected search results: %+v", payload.Results)
+	}
+
+	statsOut, err := execCLI(t, context.Background(), "", "--no-color", "--ollama-url", srv.URL, "stats", subDir, "--json")
+	if err != nil {
+		t.Fatalf("stats failed: %v", err)
+	}
+	var st model.IndexStats
+	if err := json.Unmarshal([]byte(statsOut), &st); err != nil {
+		t.Fatalf("unmarshal stats json: %v", err)
+	}
+	if st.TotalFiles != 1 || st.ActiveChunks < 2 {
+		t.Fatalf("unexpected stats: %+v", st)
+	}
+}
+
+func TestCLISearchRejectsInvalidKindAndMissingSubpath(t *testing.T) {
+	srv := startFakeOllama(t)
+	repo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\nfunc Hello() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := execCLI(t, context.Background(), "", "--no-color", "--ollama-url", srv.URL, "index", repo); err != nil {
+		t.Fatalf("index: %v", err)
+	}
+
+	// Invalid --kind should fail explicitly instead of silently returning 0 results.
+	if _, err := execCLI(t, context.Background(), "", "--no-color", "--ollama-url", srv.URL, "search", "Hello", "--path", repo, "--kind", "func"); err == nil {
+		t.Fatal("expected error for invalid --kind 'func', got nil")
+	}
+
+	// Non-existent child path inside an indexed parent repo must fail instead of walking up to parent.
+	missingChild := filepath.Join(repo, "does_not_exist")
+	if _, err := execCLI(t, context.Background(), "", "--no-color", "--ollama-url", srv.URL, "search", "Hello", "--path", missingChild); err == nil {
+		t.Fatal("expected error for non-existent --path inside indexed repo, got nil")
+	}
+}
+
+func TestCLIWatchPersistsStartupOfflineDeletions(t *testing.T) {
+	srv := startFakeOllama(t)
+	repo := t.TempDir()
+	fileA := filepath.Join(repo, "a.go")
+	fileB := filepath.Join(repo, "b.go")
+	if err := os.WriteFile(fileA, []byte("package demo\nfunc Alpha() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fileB, []byte("package demo\nfunc Beta() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := execCLI(t, context.Background(), "", "--no-color", "--ollama-url", srv.URL, "index", repo); err != nil {
+		t.Fatalf("initial index: %v", err)
+	}
+
+	// Delete b.go while Heuresis is closed (ChunksEmbedded == 0 on startup catch-up).
+	if err := os.Remove(fileB); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	_, _ = execCLI(t, ctx, "", "--no-color", "--ollama-url", srv.URL, "watch", repo)
+
+	statsOut, err := execCLI(t, context.Background(), "", "--no-color", "--ollama-url", srv.URL, "stats", repo, "--json")
+	if err != nil {
+		t.Fatalf("stats after watch: %v", err)
+	}
+	var st model.IndexStats
+	if err := json.Unmarshal([]byte(statsOut), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.TotalFiles != 1 {
+		t.Fatalf("TotalFiles on disk after watch catch-up = %d, want 1", st.TotalFiles)
+	}
+}
+
+func TestDimLabelPadsBeforeANSICodes(t *testing.T) {
+	prev := colorEnabled
+	colorEnabled = true
+	t.Cleanup(func() { colorEnabled = prev })
+
+	got := dimLabel("Files", 12)
+	want := "\033[2mFiles       \033[0m"
+	if got != want {
+		t.Fatalf("dimLabel() = %q, want %q", got, want)
+	}
+}
+
+func TestCLIBannerAndSetupDecline(t *testing.T) {
+	out, err := execCLI(t, context.Background(), "", "--no-color")
+	if err != nil {
+		t.Fatalf("root help failed: %v", err)
+	}
+	if !strings.Contains(out, "............") || strings.Contains(out, "\033[") {
+		t.Fatalf("unexpected root banner output:\n%s", out)
+	}
+
+	var setupOut bytes.Buffer
+	initColor(true)
+	if !promptYesNo(bufio.NewReader(strings.NewReader("y\n")), &setupOut, "install? ") {
+		t.Fatal("expected 'y' to return true")
+	}
+	if promptYesNo(bufio.NewReader(strings.NewReader("n\n")), &setupOut, "install? ") {
+		t.Fatal("expected 'n' to return false")
+	}
+}
