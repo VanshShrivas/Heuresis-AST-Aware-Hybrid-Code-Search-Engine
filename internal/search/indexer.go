@@ -23,13 +23,23 @@ func (e *Engine) IndexWorkspace(ctx context.Context, force bool) (IndexReport, e
 		return IndexReport{}, errors.New("workspace path is empty")
 	}
 
-	// Snapshot existing SHA-256 -> vector cache under RLock unless a full force rebuild was requested.
+	// Reuse existing vectors only when not forcing and using the same embedding model.
 	cachedVecs := make(map[[32]byte][]float32)
+	existingActive := 0
+	sameModel := false
 	if !force {
 		e.mu.RLock()
-		for h, id := range e.hashToID {
-			if vec, ok := e.hnswGraph.VectorForID(id); ok {
-				cachedVecs[h] = vec
+		sameModel = e.embeddingModel == "" || e.embeddingModel == e.embedder.ModelName()
+		for _, ch := range e.chunks {
+			if !ch.Deleted {
+				existingActive++
+			}
+		}
+		if sameModel {
+			for h, id := range e.hashToID {
+				if vec, ok := e.hnswGraph.VectorForID(id); ok {
+					cachedVecs[h] = vec
+				}
 			}
 		}
 		e.mu.RUnlock()
@@ -75,6 +85,16 @@ func (e *Engine) IndexWorkspace(ctx context.Context, force bool) (IndexReport, e
 	}
 	if err := ctx.Err(); err != nil {
 		return IndexReport{}, err
+	}
+
+	// Fast path: nothing added, removed, or missing vectors -> skip rebuilding BM25/HNSW.
+	if !force && sameModel && len(toEmbedTexts) == 0 && len(allPending) == existingActive && existingActive > 0 {
+		return IndexReport{
+			FilesIndexed: len(fileSet),
+			ChunksTotal:  len(allPending),
+			ChunksReused: reused,
+			Elapsed:      time.Since(start),
+		}, nil
 	}
 
 	// Embed only new/modified chunks outside the lock; fall back cleanly if Ollama is offline.
@@ -365,21 +385,15 @@ func (e *Engine) DeletePrefix(dirPrefix string) int {
 }
 
 func (e *Engine) maybeCompactLocked() bool {
-	compacted := false
-	if e.bm25Idx.TombstoneRatio() > e.cfg.CompactThreshold {
-		e.bm25Idx.Compact()
-		compacted = true
+	if e.bm25Idx.TombstoneRatio() <= e.cfg.CompactThreshold && e.hnswGraph.TombstoneRatio() <= e.cfg.CompactThreshold {
+		return false
 	}
-	if e.hnswGraph.TombstoneRatio() > e.cfg.CompactThreshold {
-		e.hnswGraph.Compact()
-		compacted = true
-	}
-	if compacted {
-		for id, ch := range e.chunks {
-			if ch.Deleted {
-				delete(e.chunks, id)
-			}
+	e.bm25Idx.Compact()
+	e.hnswGraph.Compact()
+	for id, ch := range e.chunks {
+		if ch.Deleted {
+			delete(e.chunks, id)
 		}
 	}
-	return compacted
+	return true
 }

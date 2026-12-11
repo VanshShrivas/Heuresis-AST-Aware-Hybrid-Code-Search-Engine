@@ -152,6 +152,7 @@ func (e *Engine) Search(
 
 	e.mu.RLock()
 	hasVectors := e.hnswGraph.ActiveCount() > 0
+	hnswDim := e.hnswGraph.Dimension()
 	e.mu.RUnlock()
 
 	effectiveMode := mode
@@ -184,6 +185,14 @@ func (e *Engine) Search(
 			} else {
 				queryVec = vec
 				e.queryVecCache.Put(query, vec)
+			}
+		}
+		if len(queryVec) > 0 && hnswDim > 0 && len(queryVec) != hnswDim {
+			if effectiveMode == model.ModeHybrid {
+				queryVec = nil
+				effectiveMode = model.ModeLexical
+			} else {
+				return nil, effectiveMode, fmt.Errorf("embedding dimension mismatch: index=%d query=%d (run heuresis index --force)", hnswDim, len(queryVec))
 			}
 		}
 	}

@@ -348,6 +348,39 @@ func TestAutoCompactionDeleteFileAndSemanticOfflineError(t *testing.T) {
 	}
 }
 
+func TestNoOpReindexPreservesCacheAndModelMismatchDegrades(t *testing.T) {
+	tmp := t.TempDir()
+	writeRepoFile(t, tmp, "a.go", "package a\nfunc AlphaWorker() {}\n")
+
+	ctx := context.Background()
+	eng := search.NewEngine(embed.NewMockEmbedder(32), search.EngineConfig{WorkspacePath: tmp})
+	if _, err := eng.IndexWorkspace(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Populate result cache, then run unchanged IndexWorkspace(false) -> cache must stay warm.
+	_, _, _ = eng.Search(ctx, "AlphaWorker", 5, model.ModeHybrid, model.SearchFilter{})
+	rep, err := eng.IndexWorkspace(ctx, false)
+	if err != nil || rep.ChunksReused != 1 || rep.ChunksEmbedded != 0 {
+		t.Fatalf("expected fast-path no-op reindex, got rep=%+v err=%v", rep, err)
+	}
+	_, _, _ = eng.Search(ctx, "AlphaWorker", 5, model.ModeHybrid, model.SearchFilter{})
+	if st := eng.Stats(); st.CacheHits != 1 {
+		t.Fatalf("expected cache hit=1 after no-op reindex, got %d", st.CacheHits)
+	}
+
+	// Reload snapshot with a different-dimension embedder (64D vs indexed 32D) -> hybrid degrades cleanly.
+	snap := eng.ExportSnapshot()
+	mismatched := search.LoadSnapshot(snap, embed.NewMockEmbedder(64), search.EngineConfig{WorkspacePath: tmp})
+	res, mode, err := mismatched.Search(ctx, "AlphaWorker", 5, model.ModeHybrid, model.SearchFilter{})
+	if err != nil || mode != model.ModeLexical || len(res) != 1 {
+		t.Fatalf("expected lexical fallback on dim mismatch, got mode=%s len=%d err=%v", mode, len(res), err)
+	}
+	if _, _, err := mismatched.Search(ctx, "AlphaWorker", 5, model.ModeSemantic, model.SearchFilter{}); err == nil {
+		t.Fatal("expected error for explicit semantic search on dim mismatch")
+	}
+}
+
 func writeRepoFile(t *testing.T, root, rel, content string) string {
 	t.Helper()
 	full := filepath.Join(root, filepath.FromSlash(rel))
