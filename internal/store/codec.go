@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"math"
 
@@ -14,13 +15,18 @@ import (
 )
 
 const (
-	magicHeader          = "HEUR"
-	formatVersion uint32 = 1
+	magicHeader               = "HEUR"
+	formatVersion      uint32 = 1
+	maxStringBytes     uint32 = 32 << 20
+	maxCollectionItems uint32 = 5_000_000
+	maxVectorDim       uint32 = 16_384
+	maxHNSWLayers      uint32 = 64
 )
 
 var (
 	ErrInvalidMagic       = errors.New("invalid heuresis index file header")
 	ErrUnsupportedVersion = errors.New("unsupported heuresis index format version")
+	ErrCorruptIndex       = errors.New("corrupt heuresis index file")
 )
 
 type binWriter struct {
@@ -109,8 +115,20 @@ func (br *binReader) readInt64() int64 { return int64(br.readUint64()) }
 func (br *binReader) readFloat32() float32 { return math.Float32frombits(br.readUint32()) }
 func (br *binReader) readFloat64() float64 { return math.Float64frombits(br.readUint64()) }
 
-func (br *binReader) readString() string {
+func (br *binReader) readCount(limit uint32, field string) int {
 	n := br.readUint32()
+	if br.err != nil {
+		return 0
+	}
+	if n > limit {
+		br.err = fmt.Errorf("%w: %s length %d exceeds limit %d", ErrCorruptIndex, field, n, limit)
+		return 0
+	}
+	return int(n)
+}
+
+func (br *binReader) readString() string {
+	n := br.readCount(maxStringBytes, "string")
 	if br.err != nil || n == 0 {
 		return ""
 	}
@@ -122,9 +140,11 @@ func (br *binReader) readString() string {
 	return string(buf)
 }
 
-// encodeSnapshot writes the complete Engine snapshot into w in compact little-endian binary format.
+// encodeSnapshot writes the complete Engine snapshot into w in compact little-endian binary format
+// followed by a 4-byte IEEE CRC32 checksum trailer.
 func encodeSnapshot(w io.Writer, snap search.Snapshot) error {
-	bw := &binWriter{w: w}
+	crc := crc32.NewIEEE()
+	bw := &binWriter{w: io.MultiWriter(w, crc)}
 
 	// Header
 	bw.writeBytes([]byte(magicHeader))
@@ -212,12 +232,20 @@ func encodeSnapshot(w io.Writer, snap search.Snapshot) error {
 		}
 	}
 
-	return bw.err
+	if bw.err != nil {
+		return bw.err
+	}
+	var trailer [4]byte
+	binary.LittleEndian.PutUint32(trailer[:], crc.Sum32())
+	_, err := w.Write(trailer[:])
+	return err
 }
 
-// decodeSnapshot reads a binary Engine snapshot from r, validating magic header and version.
+// decodeSnapshot reads a binary Engine snapshot from r, validating magic header, version,
+// sanity bounds on decoded slice sizes, and the trailing CRC32 checksum.
 func decodeSnapshot(r io.Reader) (search.Snapshot, error) {
-	br := &binReader{r: r}
+	crc := crc32.NewIEEE()
+	br := &binReader{r: io.TeeReader(r, crc)}
 
 	var magic [4]byte
 	br.readFull(magic[:])
@@ -243,7 +271,7 @@ func decodeSnapshot(r io.Reader) (search.Snapshot, error) {
 	snap.LastSyncUnix = br.readInt64()
 
 	// Section 1: Chunks
-	chunkCount := int(br.readUint32())
+	chunkCount := br.readCount(maxCollectionItems, "chunks")
 	if br.err != nil {
 		return search.Snapshot{}, br.err
 	}
@@ -272,7 +300,7 @@ func decodeSnapshot(r io.Reader) (search.Snapshot, error) {
 	snap.BM25.TotalLen = br.readFloat64()
 	snap.BM25.ActiveDocs = int(br.readUint32())
 
-	docLenCount := int(br.readUint32())
+	docLenCount := br.readCount(maxCollectionItems, "bm25 docLen")
 	if br.err != nil {
 		return search.Snapshot{}, br.err
 	}
@@ -283,7 +311,7 @@ func decodeSnapshot(r io.Reader) (search.Snapshot, error) {
 		snap.BM25.DocLen[id] = dl
 	}
 
-	tombCount := int(br.readUint32())
+	tombCount := br.readCount(maxCollectionItems, "bm25 tombstones")
 	if br.err != nil {
 		return search.Snapshot{}, br.err
 	}
@@ -292,14 +320,14 @@ func decodeSnapshot(r io.Reader) (search.Snapshot, error) {
 		snap.BM25.Tombstones[model.ChunkID(br.readUint32())] = struct{}{}
 	}
 
-	termCount := int(br.readUint32())
+	termCount := br.readCount(maxCollectionItems, "bm25 terms")
 	if br.err != nil {
 		return search.Snapshot{}, br.err
 	}
 	snap.BM25.Postings = make(map[string][]bm25.Posting, termCount)
 	for i := 0; i < termCount; i++ {
 		term := br.readString()
-		pCount := int(br.readUint32())
+		pCount := br.readCount(maxCollectionItems, "bm25 postings")
 		if br.err != nil {
 			return search.Snapshot{}, fmt.Errorf("read bm25 term %d: %w", i, br.err)
 		}
@@ -325,7 +353,7 @@ func decodeSnapshot(r io.Reader) (search.Snapshot, error) {
 	snap.HNSW.MaxLevel = int(br.readInt32())
 	snap.HNSW.DeletedCount = int(br.readInt32())
 
-	wordCount := int(br.readUint32())
+	wordCount := br.readCount(maxCollectionItems, "hnsw tombstones")
 	if br.err != nil {
 		return search.Snapshot{}, br.err
 	}
@@ -334,7 +362,7 @@ func decodeSnapshot(r io.Reader) (search.Snapshot, error) {
 		snap.HNSW.TombstoneWords[i] = br.readUint64()
 	}
 
-	nodeCount := int(br.readUint32())
+	nodeCount := br.readCount(maxCollectionItems, "hnsw nodes")
 	if br.err != nil {
 		return search.Snapshot{}, br.err
 	}
@@ -343,7 +371,7 @@ func decodeSnapshot(r io.Reader) (search.Snapshot, error) {
 		var nd hnsw.NodeSnapshot
 		nd.ID = model.ChunkID(br.readUint32())
 		nd.Level = int(br.readInt32())
-		vecLen := int(br.readUint32())
+		vecLen := br.readCount(maxVectorDim, "hnsw vector")
 		if br.err != nil {
 			return search.Snapshot{}, fmt.Errorf("read hnsw node %d: %w", i, br.err)
 		}
@@ -351,13 +379,13 @@ func decodeSnapshot(r io.Reader) (search.Snapshot, error) {
 		for j := 0; j < vecLen; j++ {
 			nd.Vec[j] = br.readFloat32()
 		}
-		layerCount := int(br.readUint32())
+		layerCount := br.readCount(maxHNSWLayers, "hnsw layers")
 		if br.err != nil {
 			return search.Snapshot{}, fmt.Errorf("read hnsw node %d layers: %w", i, br.err)
 		}
 		nd.Friends = make([][]uint32, layerCount)
 		for l := 0; l < layerCount; l++ {
-			fCount := int(br.readUint32())
+			fCount := br.readCount(maxVectorDim, "hnsw friends")
 			if br.err != nil {
 				return search.Snapshot{}, fmt.Errorf("read hnsw node %d layer %d: %w", i, l, br.err)
 			}
@@ -372,6 +400,16 @@ func decodeSnapshot(r io.Reader) (search.Snapshot, error) {
 
 	if br.err != nil {
 		return search.Snapshot{}, br.err
+	}
+
+	expectedCRC := crc.Sum32()
+	var trailer [4]byte
+	if _, err := io.ReadFull(r, trailer[:]); err != nil {
+		return search.Snapshot{}, fmt.Errorf("%w: missing crc32 trailer: %v", ErrCorruptIndex, err)
+	}
+	actualCRC := binary.LittleEndian.Uint32(trailer[:])
+	if actualCRC != expectedCRC {
+		return search.Snapshot{}, fmt.Errorf("%w: crc32 mismatch (got %#x, want %#x)", ErrCorruptIndex, actualCRC, expectedCRC)
 	}
 	return snap, nil
 }

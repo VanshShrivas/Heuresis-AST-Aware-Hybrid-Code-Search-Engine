@@ -97,6 +97,37 @@ func TestLoadRejectsInvalidMagicAndTruncatedFile(t *testing.T) {
 	if _, _, err := store.Load(truncPath); err == nil {
 		t.Fatal("expected error loading truncated index file")
 	}
+
+	// Forged 4 GiB string length right after header must return ErrCorruptIndex, never panic with OOM.
+	oomPath := filepath.Join(tmp, "oom.bin")
+	if err := os.WriteFile(oomPath, []byte("HEUR\x01\x00\x00\x00\xff\xff\xff\xff"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.Load(oomPath); !errors.Is(err, store.ErrCorruptIndex) {
+		t.Fatalf("expected ErrCorruptIndex on oversized string length, got %v", err)
+	}
+
+	// Flipping a single bit in a valid index file must fail the CRC32 trailer check.
+	repoDir := t.TempDir()
+	writeFile(t, filepath.Join(repoDir, "a.go"), "package a\nfunc Foo() {}\n")
+	eng := search.NewEngine(embed.NewMockEmbedder(16), search.EngineConfig{WorkspacePath: repoDir})
+	if _, err := eng.IndexWorkspace(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SaveEngine(repoDir, eng); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(store.IndexPath(repoDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw[len(raw)/2] ^= 0x01 // flip 1 bit in the middle of the payload
+	if err := os.WriteFile(store.IndexPath(repoDir), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.Load(store.IndexPath(repoDir)); !errors.Is(err, store.ErrCorruptIndex) {
+		t.Fatalf("expected ErrCorruptIndex on bit-flipped file, got %v", err)
+	}
 }
 
 func writeFile(t *testing.T, p, content string) {
