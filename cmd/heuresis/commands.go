@@ -213,10 +213,12 @@ func newWatchCmd(opts *globalOpts) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if rep.ChunksEmbedded > 0 || !store.Exists(workspace) {
-				_, _ = store.SaveEngine(workspace, eng)
-				fmt.Fprintf(out, "%s (%d embedded, %d reused in %s)\n",
-					styleGreen("updated"), rep.ChunksEmbedded, rep.ChunksReused, rep.Elapsed.Round(time.Millisecond))
+			if rep.Changed || !store.Exists(workspace) {
+				if _, saveErr := store.SaveEngine(workspace, eng); saveErr != nil {
+					return fmt.Errorf("save index: %w", saveErr)
+				}
+				fmt.Fprintf(out, "%s (%d chunks, %d embedded in %s)\n",
+					styleGreen("updated"), rep.ChunksTotal, rep.ChunksEmbedded, rep.Elapsed.Round(time.Millisecond))
 			} else {
 				fmt.Fprintf(out, "%s (%d chunks)\n", styleGreen("up to date"), rep.ChunksTotal)
 			}

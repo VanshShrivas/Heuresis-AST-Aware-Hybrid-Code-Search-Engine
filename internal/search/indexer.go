@@ -25,6 +25,7 @@ func (e *Engine) IndexWorkspace(ctx context.Context, force bool) (IndexReport, e
 
 	// Reuse existing vectors only when not forcing and using the same embedding model.
 	cachedVecs := make(map[[32]byte][]float32)
+	existingHashes := make(map[[32]byte]int)
 	existingActive := 0
 	sameModel := false
 	if !force {
@@ -33,6 +34,7 @@ func (e *Engine) IndexWorkspace(ctx context.Context, force bool) (IndexReport, e
 		for _, ch := range e.chunks {
 			if !ch.Deleted {
 				existingActive++
+				existingHashes[ch.ContentHash]++
 			}
 		}
 		if sameModel {
@@ -90,8 +92,19 @@ func (e *Engine) IndexWorkspace(ctx context.Context, force bool) (IndexReport, e
 		return IndexReport{}, err
 	}
 
+	unchangedHashes := existingActive > 0 && len(allPending) == existingActive
+	if unchangedHashes {
+		for _, p := range allPending {
+			if existingHashes[p.chunk.ContentHash] == 0 {
+				unchangedHashes = false
+				break
+			}
+			existingHashes[p.chunk.ContentHash]--
+		}
+	}
+
 	// Fast path: nothing added, removed, or missing vectors -> skip rebuilding BM25/HNSW.
-	if !force && sameModel && len(toEmbedTexts) == 0 && len(allPending) == existingActive && existingActive > 0 {
+	if !force && sameModel && len(toEmbedTexts) == 0 && unchangedHashes {
 		return IndexReport{
 			FilesIndexed: len(fileSet),
 			ChunksTotal:  len(allPending),
@@ -126,6 +139,16 @@ func (e *Engine) IndexWorkspace(ctx context.Context, force bool) (IndexReport, e
 				e.cfg.OnProgress("embed", embeddedCount, len(toEmbedTexts))
 			}
 		}
+	}
+
+	if !force && sameModel && unchangedHashes && embeddedCount == 0 {
+		return IndexReport{
+			FilesIndexed:     len(fileSet),
+			ChunksTotal:      len(allPending),
+			ChunksReused:     reused,
+			EmbeddingOffline: embeddingOffline,
+			Elapsed:          time.Since(start),
+		}, nil
 	}
 
 	if e.cfg.OnProgress != nil {
@@ -178,6 +201,7 @@ func (e *Engine) IndexWorkspace(ctx context.Context, force bool) (IndexReport, e
 		ChunksTotal:      len(allPending),
 		ChunksReused:     reused,
 		ChunksEmbedded:   embeddedCount,
+		Changed:          true,
 		EmbeddingOffline: embeddingOffline,
 		Elapsed:          time.Since(start),
 	}, nil

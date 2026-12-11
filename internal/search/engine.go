@@ -67,6 +67,7 @@ type IndexReport struct {
 	ChunksTotal      int
 	ChunksReused     int
 	ChunksEmbedded   int
+	Changed          bool
 	EmbeddingOffline bool
 	Elapsed          time.Duration
 }
