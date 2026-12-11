@@ -232,3 +232,13 @@ func TestWatcherReloadsEditedGitignore(t *testing.T) {
 	cancel()
 	<-done
 }
+
+func TestWatcherNewValidation(t *testing.T) {
+	if _, err := watcher.New(nil, watcher.Options{WorkspaceRoot: t.TempDir()}); err == nil {
+		t.Fatal("expected error when engine is nil")
+	}
+	eng := search.NewEngine(embed.NewMockEmbedder(16), search.EngineConfig{})
+	if _, err := watcher.New(eng, watcher.Options{}); err == nil {
+		t.Fatal("expected error when workspace root is empty")
+	}
+}

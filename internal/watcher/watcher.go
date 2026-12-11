@@ -70,6 +70,9 @@ type Watcher struct {
 
 // New constructs a Watcher bound to engine and opts.WorkspaceRoot.
 func New(engine *search.Engine, opts Options) (*Watcher, error) {
+	if engine == nil {
+		return nil, fmt.Errorf("watcher engine is nil")
+	}
 	opts = opts.normalized()
 	if opts.WorkspaceRoot == "" {
 		return nil, fmt.Errorf("watcher workspace root is empty")
