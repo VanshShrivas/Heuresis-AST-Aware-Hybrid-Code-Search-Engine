@@ -150,41 +150,93 @@ func TestCLISearchRejectsInvalidKindAndMissingSubpath(t *testing.T) {
 }
 
 func TestCLIWatchPersistsStartupOfflineDeletions(t *testing.T) {
-	srv := startFakeOllama(t)
-	repo := t.TempDir()
-	fileA := filepath.Join(repo, "a.go")
-	fileB := filepath.Join(repo, "b.go")
-	if err := os.WriteFile(fileA, []byte("package demo\nfunc Alpha() {}\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(fileB, []byte("package demo\nfunc Beta() {}\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	t.Run("hybrid_cached_delete", func(t *testing.T) {
+		srv := startFakeOllama(t)
+		repo := t.TempDir()
+		fileA := filepath.Join(repo, "a.go")
+		fileB := filepath.Join(repo, "b.go")
+		if err := os.WriteFile(fileA, []byte("package demo\nfunc Alpha() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(fileB, []byte("package demo\nfunc Beta() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 
-	if _, err := execCLI(t, context.Background(), "", "--no-color", "--ollama-url", srv.URL, "index", repo); err != nil {
-		t.Fatalf("initial index: %v", err)
-	}
+		if _, err := execCLI(t, context.Background(), "", "--no-color", "--ollama-url", srv.URL, "index", repo); err != nil {
+			t.Fatalf("initial index: %v", err)
+		}
+		if err := os.Remove(fileB); err != nil {
+			t.Fatal(err)
+		}
 
-	// Delete b.go while Heuresis is closed (ChunksEmbedded == 0 on startup catch-up).
-	if err := os.Remove(fileB); err != nil {
-		t.Fatal(err)
-	}
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		_, _ = execCLI(t, ctx, "", "--no-color", "--ollama-url", srv.URL, "watch", repo)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
-	_, _ = execCLI(t, ctx, "", "--no-color", "--ollama-url", srv.URL, "watch", repo)
+		statsOut, err := execCLI(t, context.Background(), "", "--no-color", "--ollama-url", srv.URL, "stats", repo, "--json")
+		if err != nil {
+			t.Fatalf("stats after watch: %v", err)
+		}
+		var st model.IndexStats
+		if err := json.Unmarshal([]byte(statsOut), &st); err != nil {
+			t.Fatal(err)
+		}
+		if st.TotalFiles != 1 {
+			t.Fatalf("TotalFiles on disk after watch catch-up = %d, want 1", st.TotalFiles)
+		}
+	})
 
-	statsOut, err := execCLI(t, context.Background(), "", "--no-color", "--ollama-url", srv.URL, "stats", repo, "--json")
-	if err != nil {
-		t.Fatalf("stats after watch: %v", err)
-	}
-	var st model.IndexStats
-	if err := json.Unmarshal([]byte(statsOut), &st); err != nil {
-		t.Fatal(err)
-	}
-	if st.TotalFiles != 1 {
-		t.Fatalf("TotalFiles on disk after watch catch-up = %d, want 1", st.TotalFiles)
-	}
+	t.Run("ollama_unreachable_edit_and_delete", func(t *testing.T) {
+		deadSrv := httptest.NewServer(http.NotFoundHandler())
+		deadURL := deadSrv.URL
+		deadSrv.Close()
+
+		repo := t.TempDir()
+		fileA := filepath.Join(repo, "a.go")
+		fileB := filepath.Join(repo, "b.go")
+		if err := os.WriteFile(fileA, []byte("package demo\nfunc Alpha() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(fileB, []byte("package demo\nfunc Beta() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := execCLI(t, context.Background(), "", "--no-color", "--ollama-url", deadURL, "index", repo); err != nil {
+			t.Fatalf("initial offline index: %v", err)
+		}
+
+		if err := os.Remove(fileB); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(fileA, []byte("package demo\nfunc Alpha() {}\nfunc GammaOfflineAdded() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Allow enough budget for Windows loopback connection refusal (~1-2s) before stopping watcher.
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_, _ = execCLI(t, ctx, "", "--no-color", "--ollama-url", deadURL, "watch", repo)
+
+		statsOut, err := execCLI(t, context.Background(), "", "--no-color", "--ollama-url", deadURL, "stats", repo, "--json")
+		if err != nil {
+			t.Fatalf("stats after offline watch: %v", err)
+		}
+		var st model.IndexStats
+		if err := json.Unmarshal([]byte(statsOut), &st); err != nil {
+			t.Fatal(err)
+		}
+		if st.TotalFiles != 1 {
+			t.Fatalf("TotalFiles on disk = %d, want 1", st.TotalFiles)
+		}
+
+		searchOut, err := execCLI(t, context.Background(), "", "--no-color", "--ollama-url", deadURL, "search", "GammaOfflineAdded", "--path", repo, "--mode", "lexical")
+		if err != nil {
+			t.Fatalf("search after offline watch: %v", err)
+		}
+		if !strings.Contains(searchOut, "GammaOfflineAdded") {
+			t.Fatalf("expected GammaOfflineAdded in persisted index, got:\n%s", searchOut)
+		}
+	})
 }
 
 func TestDimLabelPadsBeforeANSICodes(t *testing.T) {
