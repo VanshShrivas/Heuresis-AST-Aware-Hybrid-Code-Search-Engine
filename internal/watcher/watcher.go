@@ -13,6 +13,7 @@ import (
 
 	"github.com/heuresis/heuresis/internal/ast"
 	"github.com/heuresis/heuresis/internal/search"
+	"github.com/heuresis/heuresis/internal/store"
 )
 
 const (
@@ -86,6 +87,158 @@ func New(engine *search.Engine, opts Options) (*Watcher, error) {
 
 // Ready reports whether initial directory registration has completed.
 func (w *Watcher) Ready() bool { return w.ready.Load() }
+
+// Run watches the workspace until ctx is canceled, collapsing rapid editor save bursts
+// per file and flushing dirty index state to .heuresis/index.bin on idle or shutdown.
+func (w *Watcher) Run(ctx context.Context) error {
+	fsw, err := fsnotify.NewWatcher()
+	if err != nil {
+		return fmt.Errorf("create fsnotify watcher: %w", err)
+	}
+	defer fsw.Close()
+
+	if err := w.watchTree(fsw, w.cleanRoot, false, nil); err != nil {
+		return fmt.Errorf("register watch directories: %w", err)
+	}
+	w.ready.Store(true)
+
+	type debounceEntry struct {
+		timer *time.Timer
+		gen   uint64
+	}
+	type readyMsg struct {
+		absPath string
+		gen     uint64
+	}
+
+	pending := make(map[string]debounceEntry)
+	readyCh := make(chan readyMsg, 256)
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+
+	var genSeq uint64
+	scheduleFile := func(absPath string) {
+		if prev, ok := pending[absPath]; ok {
+			prev.timer.Stop()
+		}
+		genSeq++
+		g := genSeq
+		t := time.AfterFunc(w.opts.DebounceWindow, func() {
+			select {
+			case readyCh <- readyMsg{absPath: absPath, gen: g}:
+			case <-stopCh:
+			}
+		})
+		pending[absPath] = debounceEntry{timer: t, gen: g}
+	}
+
+	dirty := false
+	flushTimer := time.NewTimer(w.opts.FlushDelay)
+	if !flushTimer.Stop() {
+		select {
+		case <-flushTimer.C:
+		default:
+		}
+	}
+	defer flushTimer.Stop()
+
+	armFlush := func() {
+		dirty = true
+		if w.opts.DisableDiskFlush {
+			return
+		}
+		if !flushTimer.Stop() {
+			select {
+			case <-flushTimer.C:
+			default:
+			}
+		}
+		flushTimer.Reset(w.opts.FlushDelay)
+	}
+
+	flushNow := func() {
+		if !dirty || w.opts.DisableDiskFlush {
+			return
+		}
+		start := time.Now()
+		size, saveErr := store.SaveEngine(w.cleanRoot, w.engine)
+		if saveErr != nil {
+			w.emit(Event{Action: "error", Err: fmt.Errorf("flush index: %w", saveErr)})
+			return
+		}
+		dirty = false
+		w.emit(Event{
+			Action:         "flushed",
+			IndexSizeBytes: size,
+			Elapsed:        time.Since(start),
+		})
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			for _, entry := range pending {
+				entry.timer.Stop()
+			}
+			flushNow()
+			return nil
+
+		case ev, ok := <-fsw.Events:
+			if !ok {
+				flushNow()
+				return nil
+			}
+			if ev.Op == fsnotify.Chmod {
+				continue
+			}
+
+			absPath := filepath.Clean(ev.Name)
+			relSlash, ok := w.relPath(absPath)
+			if !ok || relSlash == "." || relSlash == "" {
+				continue
+			}
+
+			if ev.Op.Has(fsnotify.Create) {
+				if info, statErr := os.Stat(absPath); statErr == nil && info.IsDir() {
+					if !w.matcher.IsIgnored(relSlash, true) {
+						_ = w.watchTree(fsw, absPath, true, scheduleFile)
+					}
+					continue
+				}
+			}
+
+			if w.matcher.IsIgnored(relSlash, false) {
+				continue
+			}
+			if !ast.IsSupportedFile(absPath) {
+				continue
+			}
+
+			scheduleFile(absPath)
+
+		case msg := <-readyCh:
+			entry, ok := pending[msg.absPath]
+			if !ok || entry.gen != msg.gen {
+				continue
+			}
+			delete(pending, msg.absPath)
+
+			if w.processFile(ctx, msg.absPath) {
+				armFlush()
+			}
+
+		case <-flushTimer.C:
+			flushNow()
+
+		case watchErr, ok := <-fsw.Errors:
+			if !ok {
+				flushNow()
+				return nil
+			}
+			w.emit(Event{Action: "error", Err: watchErr})
+		}
+	}
+}
 
 // watchTree recursively registers non-ignored directories with fsnotify and optionally
 // schedules supported files already inside a newly created directory.
