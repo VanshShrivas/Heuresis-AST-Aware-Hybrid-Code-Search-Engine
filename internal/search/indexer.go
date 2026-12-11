@@ -79,6 +79,9 @@ func (e *Engine) IndexWorkspace(ctx context.Context, force bool) (IndexReport, e
 				toEmbedTexts = append(toEmbedTexts, ch.EnrichedText)
 			}
 		}
+		if e.cfg.OnProgress != nil {
+			e.cfg.OnProgress("parse", len(fileSet), len(allPending))
+		}
 	}
 	if err := <-walkErrCh; err != nil {
 		return IndexReport{}, fmt.Errorf("walk workspace: %w", err)
@@ -97,23 +100,36 @@ func (e *Engine) IndexWorkspace(ctx context.Context, force bool) (IndexReport, e
 		}, nil
 	}
 
-	// Embed only new/modified chunks outside the lock; fall back cleanly if Ollama is offline.
+	// Embed only new/modified chunks in batches outside the lock; fall back cleanly if Ollama is offline.
 	embeddingOffline := false
 	embeddedCount := 0
 	if len(toEmbedTexts) > 0 {
-		vecs, err := e.embedder.Embed(ctx, toEmbedTexts)
-		if err != nil {
-			if errors.Is(err, embed.ErrOllamaUnavailable) {
-				embeddingOffline = true
-			} else {
+		const batchSize = embed.DefaultBatchSize
+		for bStart := 0; bStart < len(toEmbedTexts); bStart += batchSize {
+			bEnd := bStart + batchSize
+			if bEnd > len(toEmbedTexts) {
+				bEnd = len(toEmbedTexts)
+			}
+			vecs, err := e.embedder.Embed(ctx, toEmbedTexts[bStart:bEnd])
+			if err != nil {
+				if errors.Is(err, embed.ErrOllamaUnavailable) {
+					embeddingOffline = true
+					break
+				}
 				return IndexReport{}, fmt.Errorf("embed chunks: %w", err)
 			}
-		} else {
-			for i, pIdx := range toEmbedIdx {
-				allPending[pIdx].vec = vecs[i]
+			for i, vec := range vecs {
+				allPending[toEmbedIdx[bStart+i]].vec = vec
 			}
-			embeddedCount = len(vecs)
+			embeddedCount += len(vecs)
+			if e.cfg.OnProgress != nil {
+				e.cfg.OnProgress("embed", embeddedCount, len(toEmbedTexts))
+			}
 		}
+	}
+
+	if e.cfg.OnProgress != nil {
+		e.cfg.OnProgress("build", 0, len(allPending))
 	}
 
 	// Build fresh BM25 + HNSW structures completely unlocked, then swap pointers in microseconds.

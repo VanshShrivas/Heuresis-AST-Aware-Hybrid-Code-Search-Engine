@@ -38,6 +38,7 @@ type EngineConfig struct {
 	HNSW              hnsw.Config
 	Walk              ast.WalkOptions
 	Chunker           ast.ChunkerOptions
+	OnProgress        func(stage string, done, total int)
 }
 
 func (c EngineConfig) normalized() EngineConfig {

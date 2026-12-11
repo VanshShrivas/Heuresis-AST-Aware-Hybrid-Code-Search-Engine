@@ -1,0 +1,302 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/heuresis/heuresis/internal/model"
+	"github.com/heuresis/heuresis/internal/search"
+	"github.com/heuresis/heuresis/internal/store"
+	"github.com/heuresis/heuresis/internal/watcher"
+)
+
+func newIndexCmd(opts *globalOpts) *cobra.Command {
+	var force bool
+
+	cmd := &cobra.Command{
+		Use:   "index [path]",
+		Short: "Index a repository into .heuresis/index.bin",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			workspace, err := resolveWorkspace(args)
+			if err != nil {
+				return err
+			}
+
+			out := cmd.OutOrStdout()
+			prog := newProgressRenderer(out)
+			embedder := opts.newEmbedder()
+			cfg := search.EngineConfig{
+				WorkspacePath: workspace,
+				OnProgress:    prog.Update,
+			}
+
+			var eng *search.Engine
+			if !force && store.Exists(workspace) {
+				if loaded, _, loadErr := store.LoadEngine(workspace, embedder, cfg); loadErr == nil {
+					eng = loaded
+				}
+			}
+			if eng == nil {
+				eng = search.NewEngine(embedder, cfg)
+			}
+
+			rep, err := eng.IndexWorkspace(cmd.Context(), force)
+			prog.Finish()
+			if err != nil {
+				return err
+			}
+
+			sizeBytes, err := store.SaveEngine(workspace, eng)
+			if err != nil {
+				return err
+			}
+
+			if rep.EmbeddingOffline {
+				fmt.Fprintf(out, "\n%s Ollama not reachable — indexed in %s (BM25) mode.\n", styleYellow("!"), styleYellow("lexical"))
+				fmt.Fprintf(out, "  Run %s to enable hybrid semantic search.\n", styleBold("heuresis setup"))
+			}
+
+			st := eng.Stats()
+			modeLabel := styleGreen(string(st.ActiveMode))
+			if st.ActiveMode == model.ModeLexical {
+				modeLabel = styleYellow(string(st.ActiveMode))
+			}
+
+			fmt.Fprintf(out, "\n%s Indexed %s in %s\n", styleGreen("✓"), styleCyan(workspace), rep.Elapsed.Round(time.Millisecond))
+			fmt.Fprintf(out, "  %-12s %d\n", styleDim("Files"), rep.FilesIndexed)
+			fmt.Fprintf(out, "  %-12s %d total (%d reused, %d embedded)\n", styleDim("Chunks"), rep.ChunksTotal, rep.ChunksReused, rep.ChunksEmbedded)
+			if st.ActiveMode == model.ModeHybrid && st.EmbeddingDim > 0 {
+				fmt.Fprintf(out, "  %-12s %s (%s, %dd)\n", styleDim("Mode"), modeLabel, st.EmbeddingModel, st.EmbeddingDim)
+			} else {
+				fmt.Fprintf(out, "  %-12s %s\n", styleDim("Mode"), modeLabel)
+			}
+			fmt.Fprintf(out, "  %-12s .heuresis/index.bin (%s)\n", styleDim("Index file"), formatBytes(sizeBytes))
+
+			if !hasHeuresisIgnored(workspace) {
+				fmt.Fprintf(out, "\n%s Tip: add %s to your %s file.\n", styleYellow("!"), styleBold(".heuresis/"), styleCyan(".gitignore"))
+			}
+			fmt.Fprintln(out)
+			return nil
+		},
+	}
+
+	cmd.Flags().BoolVarP(&force, "force", "f", false, "Force full re-index without reusing cached vectors")
+	return cmd
+}
+
+func newSearchCmd(opts *globalOpts) *cobra.Command {
+	var (
+		workspacePath string
+		modeRaw       string
+		topK          int
+		lang          string
+		prefix        string
+		fileGlob      string
+		kind          string
+		maxLines      int
+		asJSON        bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "search <query>",
+		Short: "Hybrid (BM25 + HNSW) semantic and lexical code search",
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			query := strings.Join(args, " ")
+			mode, err := model.ParseSearchMode(modeRaw)
+			if err != nil {
+				return err
+			}
+
+			startDir := workspacePath
+			if startDir == "" {
+				startDir = "."
+			}
+			workspace, found := findIndexedWorkspace(startDir)
+			if !found {
+				return fmt.Errorf("no .heuresis/index.bin found (run `heuresis index` in your repository root first)")
+			}
+
+			embedder := opts.newEmbedder()
+			eng, _, err := store.LoadEngine(workspace, embedder, search.EngineConfig{WorkspacePath: workspace})
+			if err != nil {
+				return fmt.Errorf("load index: %w", err)
+			}
+
+			filter := model.SearchFilter{
+				Language:   lang,
+				PathPrefix: prefix,
+				FileGlob:   fileGlob,
+				SymbolKind: model.SymbolKind(kind),
+			}
+
+			start := time.Now()
+			results, effectiveMode, err := eng.Search(cmd.Context(), query, topK, mode, filter)
+			elapsed := time.Since(start)
+			if err != nil {
+				return err
+			}
+
+			out := cmd.OutOrStdout()
+			if asJSON {
+				enc := json.NewEncoder(out)
+				enc.SetIndent("", "  ")
+				return enc.Encode(map[string]any{
+					"query":      query,
+					"mode":       effectiveMode,
+					"elapsed_ms": float64(elapsed.Microseconds()) / 1000.0,
+					"results":    results,
+				})
+			}
+
+			if mode == model.ModeHybrid && effectiveMode == model.ModeLexical {
+				fmt.Fprintf(out, "%s Fallback to %s (BM25) mode — Ollama offline or no vectors indexed.\n", styleYellow("!"), styleYellow("lexical"))
+			}
+			printSearchResults(out, results, effectiveMode, elapsed, maxLines)
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVarP(&workspacePath, "path", "p", ".", "Workspace directory (auto-discovers parent .heuresis/)")
+	cmd.Flags().StringVarP(&modeRaw, "mode", "m", "hybrid", "Search mode: hybrid, lexical, or semantic")
+	cmd.Flags().IntVarP(&topK, "top", "k", 5, "Maximum number of results to return")
+	cmd.Flags().StringVar(&lang, "lang", "", "Filter by language (go, python, typescript, javascript, cpp)")
+	cmd.Flags().StringVar(&prefix, "prefix", "", "Filter by relative path prefix (e.g. internal/hnsw)")
+	cmd.Flags().StringVar(&fileGlob, "glob", "", "Filter by file glob (e.g. *_test.go)")
+	cmd.Flags().StringVar(&kind, "kind", "", "Filter by symbol kind (function, method, class, struct, interface, type)")
+	cmd.Flags().IntVar(&maxLines, "lines", 12, "Max code snippet lines shown per match")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output results as JSON")
+	return cmd
+}
+
+func newWatchCmd(opts *globalOpts) *cobra.Command {
+	var debounce time.Duration
+
+	cmd := &cobra.Command{
+		Use:   "watch [path]",
+		Short: "Watch a repository for live incremental index updates",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			workspace, err := resolveWorkspace(args)
+			if err != nil {
+				return err
+			}
+
+			out := cmd.OutOrStdout()
+			embedder := opts.newEmbedder()
+			cfg := search.EngineConfig{WorkspacePath: workspace}
+
+			var eng *search.Engine
+			if store.Exists(workspace) {
+				loadStart := time.Now()
+				loaded, size, loadErr := store.LoadEngine(workspace, embedder, cfg)
+				if loadErr == nil {
+					eng = loaded
+					st := eng.Stats()
+					fmt.Fprintf(out, "%s Loaded .heuresis/index.bin (%d chunks, %s) in %s\n",
+						styleGreen("✓"), st.ActiveChunks, formatBytes(size), time.Since(loadStart).Round(100*time.Microsecond))
+				}
+			}
+			if eng == nil {
+				eng = search.NewEngine(embedder, cfg)
+			}
+
+			// Reconcile any edits made while closed (e.g. crash before rename or git pull).
+			fmt.Fprintf(out, "  %s ", styleDim("Startup catch-up sync..."))
+			rep, err := eng.IndexWorkspace(cmd.Context(), false)
+			if err != nil {
+				return err
+			}
+			if rep.ChunksEmbedded > 0 || !store.Exists(workspace) {
+				_, _ = store.SaveEngine(workspace, eng)
+				fmt.Fprintf(out, "%s (%d embedded, %d reused in %s)\n",
+					styleGreen("updated"), rep.ChunksEmbedded, rep.ChunksReused, rep.Elapsed.Round(time.Millisecond))
+			} else {
+				fmt.Fprintf(out, "%s (%d chunks)\n", styleGreen("up to date"), rep.ChunksTotal)
+			}
+
+			w, err := watcher.New(eng, watcher.Options{
+				WorkspaceRoot:  workspace,
+				DebounceWindow: debounce,
+				OnEvent: func(ev watcher.Event) {
+					ts := styleDim(time.Now().Format("[15:04:05]"))
+					switch ev.Action {
+					case "patched":
+						fmt.Fprintf(out, "%s %s  %s  (+%d -%d, %d unchanged)  %s\n",
+							ts, styleGreen("patched"), styleCyan(ev.RelPath),
+							ev.ChunksAdded, ev.ChunksDeleted, ev.ChunksUnchanged,
+							styleDim(ev.Elapsed.Round(time.Millisecond).String()))
+					case "deleted":
+						fmt.Fprintf(out, "%s %s  %s  (-%d chunks)\n",
+							ts, styleRed("deleted"), styleCyan(ev.RelPath), ev.ChunksDeleted)
+					case "flushed":
+						fmt.Fprintf(out, "%s %s  .heuresis/index.bin (%s)  %s\n",
+							ts, styleYellow("flushed"), formatBytes(ev.IndexSizeBytes),
+							styleDim(ev.Elapsed.Round(time.Millisecond).String()))
+					case "error":
+						fmt.Fprintf(out, "%s %s    %v\n", ts, styleRed("error"), ev.Err)
+					}
+				},
+			})
+			if err != nil {
+				return err
+			}
+
+			fmt.Fprintf(out, "%s Watching %s (debounce %s) — press %s to stop.\n\n",
+				styleCyan("●"), styleBold(workspace), debounce, styleBold("Ctrl+C"))
+
+			if err := w.Run(cmd.Context()); err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "\n%s Stopped watcher cleanly.\n", styleGreen("✓"))
+			return nil
+		},
+	}
+
+	cmd.Flags().DurationVar(&debounce, "debounce", watcher.DefaultDebounceWindow, "Per-file save debounce window")
+	return cmd
+}
+
+func newStatsCmd(opts *globalOpts) *cobra.Command {
+	var asJSON bool
+
+	cmd := &cobra.Command{
+		Use:   "stats [path]",
+		Short: "Show index health, chunk counts, mode, and disk size",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			startDir := "."
+			if len(args) > 0 {
+				startDir = args[0]
+			}
+			workspace, found := findIndexedWorkspace(startDir)
+			if !found {
+				return fmt.Errorf("no .heuresis/index.bin found under %q (run `heuresis index` first)", filepath.Clean(startDir))
+			}
+
+			eng, _, err := store.LoadEngine(workspace, opts.newEmbedder(), search.EngineConfig{WorkspacePath: workspace})
+			if err != nil {
+				return fmt.Errorf("load index: %w", err)
+			}
+
+			st := eng.Stats()
+			out := cmd.OutOrStdout()
+			if asJSON {
+				enc := json.NewEncoder(out)
+				enc.SetIndent("", "  ")
+				return enc.Encode(st)
+			}
+			printStatsTable(out, st)
+			return nil
+		},
+	}
+
+	cmd.Flags().BoolVar(&asJSON, "json", false, "Output stats as JSON")
+	return cmd
+}
