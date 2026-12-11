@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/heuresis/heuresis/internal/embed"
 	"github.com/heuresis/heuresis/internal/search"
@@ -36,11 +37,11 @@ func Save(path string, snap search.Snapshot) (int64, error) {
 		return 0, fmt.Errorf("create index dir: %w", err)
 	}
 
-	tmpPath := path + ".tmp"
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return 0, fmt.Errorf("open temp index: %w", err)
 	}
+	tmpPath := f.Name()
 
 	cleanup := true
 	defer func() {
@@ -73,12 +74,27 @@ func Save(path string, snap search.Snapshot) (int64, error) {
 	if err := f.Close(); err != nil {
 		return 0, fmt.Errorf("close temp index: %w", err)
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err := renameWithRetry(tmpPath, path); err != nil {
 		return 0, fmt.Errorf("atomic rename index: %w", err)
 	}
 
 	cleanup = false
 	return sizeBytes, nil
+}
+
+// renameWithRetry retries os.Rename briefly to ride out transient Windows NTFS sharing
+// locks when a concurrent reader or antivirus scanner briefly holds the target file open.
+func renameWithRetry(src, dst string) error {
+	var lastErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		if err := os.Rename(src, dst); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		time.Sleep(time.Duration(15*(attempt+1)) * time.Millisecond)
+	}
+	return lastErr
 }
 
 // Load reads and decodes a persisted binary snapshot from path, returning the snapshot and file size.

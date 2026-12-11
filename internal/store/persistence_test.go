@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -49,9 +50,10 @@ func ValidateSession(tok string) bool { return len(tok) > 0 }
 		t.Fatalf("expected persisted index file, size=%d exists=%v", size, store.Exists(tmp))
 	}
 
-	// Ensure no leftover .tmp file remains after atomic rename.
-	if _, err := os.Stat(store.IndexPath(tmp) + ".tmp"); !os.IsNotExist(err) {
-		t.Fatalf("expected .tmp file cleaned up after rename")
+	// Ensure no leftover *.tmp files remain after atomic rename.
+	matches, _ := filepath.Glob(store.IndexPath(tmp) + ".*.tmp")
+	if len(matches) != 0 {
+		t.Fatalf("expected temp files cleaned up after rename, found %v", matches)
 	}
 
 	loadStart := time.Now()
@@ -127,6 +129,60 @@ func TestLoadRejectsInvalidMagicAndTruncatedFile(t *testing.T) {
 	}
 	if _, _, err := store.Load(store.IndexPath(repoDir)); !errors.Is(err, store.ErrCorruptIndex) {
 		t.Fatalf("expected ErrCorruptIndex on bit-flipped file, got %v", err)
+	}
+}
+
+func TestConcurrentSavePatchAndLoadRace(t *testing.T) {
+	tmp := t.TempDir()
+	srcPath := filepath.Join(tmp, "worker.go")
+	writeFile(t, srcPath, "package w\nfunc HandleJob() int { return 1 }\n")
+
+	mock := embed.NewMockEmbedder(32)
+	eng := search.NewEngine(mock, search.EngineConfig{WorkspacePath: tmp})
+	ctx := context.Background()
+	if _, err := eng.IndexWorkspace(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SaveEngine(tmp, eng); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	// 3 concurrent SaveEngine writers + 1 PatchFile mutator + 2 Load readers on Windows NTFS.
+	for s := 0; s < 3; s++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 6; i++ {
+				if _, err := store.SaveEngine(tmp, eng); err != nil {
+					t.Errorf("concurrent SaveEngine failed: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 6; i++ {
+			writeFile(t, srcPath, "package w\nfunc HandleJob() int { return "+string(rune('1'+i))+" }\n")
+			_, _ = eng.PatchFile(ctx, srcPath, "worker.go")
+		}
+	}()
+	for r := 0; r < 2; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 6; i++ {
+				_, _, _ = store.Load(store.IndexPath(tmp))
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Final persisted index must decode cleanly with valid CRC32.
+	if _, _, err := store.LoadEngine(tmp, mock, search.EngineConfig{WorkspacePath: tmp}); err != nil {
+		t.Fatalf("final LoadEngine after concurrent saves failed: %v", err)
 	}
 }
 
