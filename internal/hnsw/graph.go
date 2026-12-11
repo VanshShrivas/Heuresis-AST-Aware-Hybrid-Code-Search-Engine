@@ -477,15 +477,27 @@ type Snapshot struct {
 	MaxLevel       int
 }
 
-// ExportSnapshot exports the internal graph structure for binary persistence.
+// ExportSnapshot exports an isolated deep copy of the graph structure for binary persistence.
 func (g *Graph) ExportSnapshot() Snapshot {
 	nodes := make([]NodeSnapshot, len(g.nodes))
 	for i, nd := range g.nodes {
+		vecCopy := make([]float32, len(nd.vec))
+		copy(vecCopy, nd.vec)
+
+		friendsCopy := make([][]uint32, len(nd.friends))
+		for l, lf := range nd.friends {
+			if len(lf) > 0 {
+				fc := make([]uint32, len(lf))
+				copy(fc, lf)
+				friendsCopy[l] = fc
+			}
+		}
+
 		nodes[i] = NodeSnapshot{
 			ID:      nd.id,
-			Vec:     nd.vec,
+			Vec:     vecCopy,
 			Level:   nd.level,
-			Friends: nd.friends,
+			Friends: friendsCopy,
 		}
 	}
 	words := make([]uint64, len(g.tombstones.words))

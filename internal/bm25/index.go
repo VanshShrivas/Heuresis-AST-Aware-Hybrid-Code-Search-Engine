@@ -267,10 +267,24 @@ type Snapshot struct {
 }
 
 func (idx *Index) ExportSnapshot() Snapshot {
+	postings := make(map[string][]Posting, len(idx.postings))
+	for term, list := range idx.postings {
+		copied := make([]Posting, len(list))
+		copy(copied, list)
+		postings[term] = copied
+	}
+	docLen := make(map[model.ChunkID]float64, len(idx.docLen))
+	for id, dl := range idx.docLen {
+		docLen[id] = dl
+	}
+	tombstones := make(map[model.ChunkID]struct{}, len(idx.tombstones))
+	for id := range idx.tombstones {
+		tombstones[id] = struct{}{}
+	}
 	return Snapshot{
-		Postings:   idx.postings,
-		DocLen:     idx.docLen,
-		Tombstones: idx.tombstones,
+		Postings:   postings,
+		DocLen:     docLen,
+		Tombstones: tombstones,
 		TotalLen:   idx.totalLen,
 		ActiveDocs: idx.activeDocs,
 	}
