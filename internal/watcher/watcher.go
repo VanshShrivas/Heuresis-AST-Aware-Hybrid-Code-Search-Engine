@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -344,7 +345,11 @@ func (w *Watcher) relPath(absPath string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	return filepath.ToSlash(rel), true
+	slash := filepath.ToSlash(rel)
+	if slash == ".." || strings.HasPrefix(slash, "../") {
+		return "", false
+	}
+	return slash, true
 }
 
 func (w *Watcher) emit(ev Event) {

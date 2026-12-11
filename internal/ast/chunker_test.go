@@ -437,6 +437,22 @@ func TestUnicodeCommentsAndCRLFLineNumbers(t *testing.T) {
 	}
 }
 
+func TestIgnoreMatcherParentDirectoryRules(t *testing.T) {
+	tmp := t.TempDir()
+	writeFile(t, filepath.Join(tmp, ".gitignore"), "generated/\n")
+
+	m := ast.LoadIgnoreMatcher(tmp)
+	if !m.IsIgnored("generated/foo.go", false) {
+		t.Fatal("expected generated/foo.go to be ignored by 'generated/' rule")
+	}
+	if !m.IsIgnored("node_modules/pkg/index.js", false) {
+		t.Fatal("expected node_modules/pkg/index.js to be ignored via defaultSkipDirs parent")
+	}
+	if m.IsIgnored("src/app.go", false) {
+		t.Fatal("expected src/app.go not to be ignored")
+	}
+}
+
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

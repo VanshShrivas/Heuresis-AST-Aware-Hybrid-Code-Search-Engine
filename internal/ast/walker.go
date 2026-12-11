@@ -122,9 +122,18 @@ func parseIgnoreRule(baseDir, raw string) ignoreRule {
 	return r
 }
 
-// IsIgnored reports whether a forward-slash relative path should be skipped.
+// IsIgnored reports whether a forward-slash relative path (or any parent directory) should be skipped.
 func (m *IgnoreMatcher) IsIgnored(relPath string, isDir bool) bool {
 	relPath = filepath.ToSlash(strings.TrimPrefix(relPath, "./"))
+	for i := 0; i < len(relPath); i++ {
+		if relPath[i] == '/' && m.isIgnoredSingle(relPath[:i], true) {
+			return true
+		}
+	}
+	return m.isIgnoredSingle(relPath, isDir)
+}
+
+func (m *IgnoreMatcher) isIgnoredSingle(relPath string, isDir bool) bool {
 	base := path.Base(relPath)
 	if isDir {
 		if _, skip := defaultSkipDirs[base]; skip {
