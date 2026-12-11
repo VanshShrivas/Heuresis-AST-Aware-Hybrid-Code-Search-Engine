@@ -17,8 +17,8 @@ import (
 const (
 	DefaultOllamaURL   = "http://localhost:11434"
 	DefaultOllamaModel = "qwen3-embedding:0.6b"
-	DefaultBatchSize   = 32
-	DefaultTimeout     = 30 * time.Second
+	DefaultBatchSize   = 8
+	DefaultTimeout     = 120 * time.Second
 	DefaultMaxRetries  = 2
 )
 
