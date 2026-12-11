@@ -69,14 +69,14 @@ func newIndexCmd(opts *globalOpts) *cobra.Command {
 			}
 
 			fmt.Fprintf(out, "\n%s Indexed %s in %s\n", styleGreen("✓"), styleCyan(workspace), rep.Elapsed.Round(time.Millisecond))
-			fmt.Fprintf(out, "  %-12s %d\n", styleDim("Files"), rep.FilesIndexed)
-			fmt.Fprintf(out, "  %-12s %d total (%d reused, %d embedded)\n", styleDim("Chunks"), rep.ChunksTotal, rep.ChunksReused, rep.ChunksEmbedded)
+			fmt.Fprintf(out, "  %s %d\n", dimLabel("Files", 12), rep.FilesIndexed)
+			fmt.Fprintf(out, "  %s %d total (%d reused, %d embedded)\n", dimLabel("Chunks", 12), rep.ChunksTotal, rep.ChunksReused, rep.ChunksEmbedded)
 			if st.ActiveMode == model.ModeHybrid && st.EmbeddingDim > 0 {
-				fmt.Fprintf(out, "  %-12s %s (%s, %dd)\n", styleDim("Mode"), modeLabel, st.EmbeddingModel, st.EmbeddingDim)
+				fmt.Fprintf(out, "  %s %s (%s, %dd)\n", dimLabel("Mode", 12), modeLabel, st.EmbeddingModel, st.EmbeddingDim)
 			} else {
-				fmt.Fprintf(out, "  %-12s %s\n", styleDim("Mode"), modeLabel)
+				fmt.Fprintf(out, "  %s %s\n", dimLabel("Mode", 12), modeLabel)
 			}
-			fmt.Fprintf(out, "  %-12s .heuresis/index.bin (%s)\n", styleDim("Index file"), formatBytes(sizeBytes))
+			fmt.Fprintf(out, "  %s .heuresis/index.bin (%s)\n", dimLabel("Index file", 12), formatBytes(sizeBytes))
 
 			if !hasHeuresisIgnored(workspace) {
 				fmt.Fprintf(out, "\n%s Tip: add %s to your %s file.\n", styleYellow("!"), styleBold(".heuresis/"), styleCyan(".gitignore"))

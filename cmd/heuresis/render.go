@@ -51,6 +51,10 @@ func styleMagenta(s string) string { return paint("1;35", s) }
 func styleBold(s string) string    { return paint("1", s) }
 func styleDim(s string) string     { return paint("2", s) }
 
+func dimLabel(label string, width int) string {
+	return styleDim(fmt.Sprintf("%-*s", width, label))
+}
+
 func renderBanner() string {
 	return styleCyan(titleBanner) + "\n"
 }
@@ -191,7 +195,7 @@ func printStatsTable(w io.Writer, st model.IndexStats) {
 		{"Last Sync", syncText},
 	}
 	for _, row := range rows {
-		fmt.Fprintf(w, "  %-15s %s\n", styleDim(row[0]), row[1])
+		fmt.Fprintf(w, "  %s %s\n", dimLabel(row[0], 15), row[1])
 	}
 	fmt.Fprintln(w)
 }
