@@ -2,6 +2,8 @@ package search_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -295,6 +297,55 @@ func TestConcurrentSearchAndPatchRace(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+func TestAutoCompactionDeleteFileAndSemanticOfflineError(t *testing.T) {
+	tmp := t.TempDir()
+	for i := 1; i <= 5; i++ {
+		writeRepoFile(t, tmp, fmt.Sprintf("f%d.go", i), fmt.Sprintf("package p\nfunc TargetFunc%d() int { return %d }\n", i, i))
+	}
+
+	eng := search.NewEngine(embed.NewMockEmbedder(32), search.EngineConfig{
+		WorkspacePath:    tmp,
+		CompactThreshold: 0.20,
+	})
+	ctx := context.Background()
+	if _, err := eng.IndexWorkspace(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Deleting 2 out of 5 files = 40% tombstones (> 20% threshold) must auto-compact tombstones back to 0.
+	if n := eng.DeleteFile("f1.go"); n != 1 {
+		t.Fatalf("DeleteFile(f1.go) = %d, want 1", n)
+	}
+	if n := eng.DeleteFile("f2.go"); n != 1 {
+		t.Fatalf("DeleteFile(f2.go) = %d, want 1", n)
+	}
+	st := eng.Stats()
+	if st.ActiveChunks != 3 || st.Tombstones != 0 {
+		t.Fatalf("expected auto-compaction leaving 3 active and 0 tombstones, got %+v", st)
+	}
+
+	// Explicit semantic mode on an offline/empty engine must return ErrOllamaUnavailable.
+	offline := embed.NewMockEmbedder(32)
+	offline.SetAvailable(false)
+	emptyEng := search.NewEngine(offline, search.EngineConfig{WorkspacePath: tmp})
+	if _, err := emptyEng.IndexWorkspace(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := emptyEng.Search(ctx, "TargetFunc3", 5, model.ModeSemantic, model.SearchFilter{}); !errors.Is(err, embed.ErrOllamaUnavailable) {
+		t.Fatalf("expected ErrOllamaUnavailable for explicit semantic search without vectors, got %v", err)
+	}
+
+	// Whitespace-only edit via PatchFile must result in 0 added and 0 deleted chunks.
+	f3Path := writeRepoFile(t, tmp, "f3.go", "package p\r\nfunc TargetFunc3() int { return 3 }\r\n  ")
+	patchRep, err := eng.PatchFile(ctx, f3Path, "f3.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if patchRep.ChunksAdded != 0 || patchRep.ChunksDeleted != 0 || patchRep.ChunksUnchanged != 1 {
+		t.Fatalf("expected no-op on whitespace-only edit, got %+v", patchRep)
+	}
 }
 
 func writeRepoFile(t *testing.T, root, rel, content string) string {

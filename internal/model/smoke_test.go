@@ -60,4 +60,26 @@ func TestContentHashNormalization(t *testing.T) {
 	if h1 != h2 {
 		t.Fatalf("expected normalized hashes to match, got %x vs %x", h1, h2)
 	}
+	h3 := model.ComputeContentHash("other/b.go", "func foo() {}\n")
+	if h1 == h3 {
+		t.Fatal("expected different file paths to produce distinct content hashes")
+	}
+}
+
+func TestParseSearchModeValidation(t *testing.T) {
+	valid := map[string]model.SearchMode{
+		"":           model.ModeHybrid,
+		"  HYBRID ":  model.ModeHybrid,
+		"lexical":    model.ModeLexical,
+		"Semantic":   model.ModeSemantic,
+	}
+	for raw, want := range valid {
+		got, err := model.ParseSearchMode(raw)
+		if err != nil || got != want {
+			t.Errorf("ParseSearchMode(%q) = (%q, %v), want (%q, nil)", raw, got, err, want)
+		}
+	}
+	if _, err := model.ParseSearchMode("fuzzy"); err == nil {
+		t.Fatal("expected error for unknown search mode 'fuzzy'")
+	}
 }

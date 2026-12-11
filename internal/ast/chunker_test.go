@@ -414,6 +414,29 @@ func TestTrickySyntaxAndHighConcurrency(t *testing.T) {
 	}
 }
 
+func TestUnicodeCommentsAndCRLFLineNumbers(t *testing.T) {
+	parser := tree_sitter.NewParser()
+	defer parser.Close()
+
+	// Windows CRLF endings + multi-byte UTF-8 comments (em-dash, emoji, CJK) must not skew byte slicing or line numbers.
+	src := "package u\r\n\r\n// Handles café — 日本語 🚀\r\nfunc HandleUnicode() string {\r\n\treturn \"ok\"\r\n}\r\n"
+	spec, _ := ast.LanguageForFile("unicode.go")
+	chunks, err := ast.ChunkBytes(parser, spec, "unicode.go", []byte(src), ast.ChunkerOptions{})
+	if err != nil {
+		t.Fatalf("ChunkBytes failed: %v", err)
+	}
+	if len(chunks) != 1 {
+		t.Fatalf("expected 1 chunk, got %d", len(chunks))
+	}
+	ch := chunks[0]
+	if ch.StartLine != 3 || ch.EndLine != 6 {
+		t.Fatalf("line range = %d..%d, want 3..6", ch.StartLine, ch.EndLine)
+	}
+	if !strings.Contains(ch.Code, "🚀") || !strings.Contains(ch.Code, "HandleUnicode") {
+		t.Fatalf("unexpected chunk code: %q", ch.Code)
+	}
+}
+
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

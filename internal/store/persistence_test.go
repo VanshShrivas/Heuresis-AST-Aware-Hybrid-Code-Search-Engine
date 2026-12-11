@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -183,6 +184,60 @@ func TestConcurrentSavePatchAndLoadRace(t *testing.T) {
 	// Final persisted index must decode cleanly with valid CRC32.
 	if _, _, err := store.LoadEngine(tmp, mock, search.EngineConfig{WorkspacePath: tmp}); err != nil {
 		t.Fatalf("final LoadEngine after concurrent saves failed: %v", err)
+	}
+}
+
+func TestUnsupportedVersionEmptyAndTombstonedRoundTrip(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. Unsupported format version (99) must return ErrUnsupportedVersion.
+	badVer := filepath.Join(tmp, "v99.bin")
+	if err := os.WriteFile(badVer, []byte("HEUR\x63\x00\x00\x00"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.Load(badVer); !errors.Is(err, store.ErrUnsupportedVersion) {
+		t.Fatalf("expected ErrUnsupportedVersion, got %v", err)
+	}
+
+	// 2. Empty engine (0 chunks, 0 vectors) must save and reload cleanly.
+	emptyRepo := t.TempDir()
+	mock := embed.NewMockEmbedder(32)
+	emptyEng := search.NewEngine(mock, search.EngineConfig{WorkspacePath: emptyRepo})
+	if _, err := store.SaveEngine(emptyRepo, emptyEng); err != nil {
+		t.Fatalf("SaveEngine on empty engine failed: %v", err)
+	}
+	loadedEmpty, _, err := store.LoadEngine(emptyRepo, mock, search.EngineConfig{WorkspacePath: emptyRepo})
+	if err != nil {
+		t.Fatalf("LoadEngine on empty engine failed: %v", err)
+	}
+	if st := loadedEmpty.Stats(); st.ActiveChunks != 0 || st.VectorCount != 0 {
+		t.Fatalf("unexpected empty engine stats: %+v", st)
+	}
+
+	// 3. Engine with uncompacted tombstones (< 20%) must preserve deleted state across Save + Load.
+	tombRepo := t.TempDir()
+	for i := 1; i <= 10; i++ {
+		writeFile(t, filepath.Join(tombRepo, fmt.Sprintf("mod%d.go", i)),
+			fmt.Sprintf("package m\nfunc UniqueSymbol%d() int { return %d }\n", i, i))
+	}
+	ctx := context.Background()
+	tombEng := search.NewEngine(mock, search.EngineConfig{WorkspacePath: tombRepo, CompactThreshold: 0.50})
+	if _, err := tombEng.IndexWorkspace(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	tombEng.DeleteFile("mod1.go")
+	if _, err := store.SaveEngine(tombRepo, tombEng); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, _, err := store.LoadEngine(tombRepo, mock, search.EngineConfig{WorkspacePath: tombRepo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := reloaded.Stats(); st.ActiveChunks != 9 || st.Tombstones != 1 {
+		t.Fatalf("expected 9 active and 1 persisted tombstone, got %+v", st)
+	}
+	if res, _, _ := reloaded.Search(ctx, "UniqueSymbol1", 5, model.ModeHybrid, model.SearchFilter{}); len(res) > 0 && res[0].Chunk.SymbolName == "UniqueSymbol1" {
+		t.Fatalf("tombstoned UniqueSymbol1 resurrected after binary reload: %+v", res[0])
 	}
 }
 

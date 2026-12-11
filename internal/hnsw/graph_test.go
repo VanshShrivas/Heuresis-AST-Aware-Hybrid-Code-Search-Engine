@@ -215,6 +215,64 @@ func TestHNSWSnapshotAndDuplicateID(t *testing.T) {
 	}
 }
 
+func TestHNSWDeleteEntryPointDimensionMismatchAndFullWipe(t *testing.T) {
+	rng := rand.New(rand.NewSource(55))
+	g := hnsw.NewGraph(hnsw.Config{M: 8, EfConstruction: 64, EfSearch: 32, Seed: 7})
+
+	// 1. Insert 100 vectors of dim 16; verify dim mismatch on Insert and Search fails safely.
+	vecs := make([][]float32, 100)
+	for i := range vecs {
+		vecs[i] = randomUnitVec(rng, 16)
+		if err := g.Insert(model.ChunkID(i+1), vecs[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := g.Insert(999, []float32{1, 0, 0}); err == nil {
+		t.Fatal("expected dimension mismatch error on Insert")
+	}
+	if hits := g.Search([]float32{1, 0, 0}, 5, 16); hits != nil {
+		t.Fatalf("expected nil hits on wrong query dimension, got %+v", hits)
+	}
+	if hits := g.Search(make([]float32, 16), 5, 16); hits != nil {
+		t.Fatalf("expected nil hits on zero query vector, got %+v", hits)
+	}
+
+	// 2. Specifically tombstone the graph's global EntryPoint node and verify routing still works!
+	snap := g.ExportSnapshot()
+	epID := snap.Nodes[snap.EntryPoint].ID
+	g.Delete(epID)
+
+	hits := g.Search(vecs[0], 10, 32)
+	if len(hits) != 10 {
+		t.Fatalf("expected 10 active hits even with EntryPoint deleted, got %d", len(hits))
+	}
+	for _, h := range hits {
+		if h.DocID == epID {
+			t.Fatalf("tombstoned EntryPoint %d leaked into Search results", epID)
+		}
+	}
+
+	// 3. Delete ALL remaining nodes -> Compact to empty -> insert fresh vector -> verify recovery.
+	for i := 0; i < 100; i++ {
+		g.Delete(model.ChunkID(i + 1))
+	}
+	if g.ActiveCount() != 0 || g.Search(vecs[0], 5, 16) != nil {
+		t.Fatalf("expected 0 active nodes and nil search after deleting all nodes")
+	}
+	if purged := g.Compact(); purged != 100 || g.TotalCount() != 0 {
+		t.Fatalf("after full-wipe Compact: purged=%d total=%d", purged, g.TotalCount())
+	}
+
+	fresh := randomUnitVec(rng, 16)
+	if err := g.Insert(500, fresh); err != nil {
+		t.Fatalf("Insert after full-wipe Compact failed: %v", err)
+	}
+	after := g.Search(fresh, 5, 16)
+	if len(after) != 1 || after[0].DocID != 500 {
+		t.Fatalf("expected fresh node 500 after full wipe, got %+v", after)
+	}
+}
+
 func generateClusteredVectors(rng *rand.Rand, n, dim, clusters int) [][]float32 {
 	centers := make([][]float32, clusters)
 	for c := 0; c < clusters; c++ {

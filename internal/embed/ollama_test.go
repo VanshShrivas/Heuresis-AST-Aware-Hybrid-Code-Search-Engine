@@ -157,6 +157,53 @@ func TestMockEmbedderDeterminismAndSimilarity(t *testing.T) {
 	}
 }
 
+func TestOllamaClient404FailsFastAndBadCountAndZeroNorm(t *testing.T) {
+	// 1. HTTP 404 (model not pulled) must NOT retry.
+	var hits404 atomic.Int32
+	srv404 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits404.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":"model 'missing' not found"}`))
+	}))
+	defer srv404.Close()
+
+	c404 := embed.NewOllamaClient(embed.OllamaOptions{BaseURL: srv404.URL, MaxRetries: 3})
+	_, err := c404.EmbedOne(context.Background(), "hello")
+	if !errors.Is(err, embed.ErrOllamaUnavailable) {
+		t.Fatalf("expected ErrOllamaUnavailable on 404, got %v", err)
+	}
+	if hits404.Load() != 1 {
+		t.Fatalf("expected 404 to fail fast with 1 attempt, got %d", hits404.Load())
+	}
+
+	// 2. Server returning wrong embedding count must return an error, never slice panic.
+	srvBad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"embeddings": [][]float32{{1, 0}}})
+	}))
+	defer srvBad.Close()
+
+	cBad := embed.NewOllamaClient(embed.OllamaOptions{BaseURL: srvBad.URL, MaxRetries: 0})
+	if _, err := cBad.Embed(context.Background(), []string{"a", "b"}); err == nil {
+		t.Fatal("expected error when Ollama returns fewer embeddings than requested")
+	}
+
+	// 3. Context cancellation mid-batch stops immediately.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := cBad.Embed(ctx, []string{"a", "b"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	// 4. NormalizeL2 on zero vector must not produce NaN.
+	zero := []float32{0, 0, 0}
+	embed.NormalizeL2(zero)
+	for i, v := range zero {
+		if math.IsNaN(float64(v)) || v != 0 {
+			t.Fatalf("zero[%d] = %v after NormalizeL2, want 0", i, v)
+		}
+	}
+}
+
 func dot(a, b []float32) float32 {
 	var s float32
 	for i := range a {

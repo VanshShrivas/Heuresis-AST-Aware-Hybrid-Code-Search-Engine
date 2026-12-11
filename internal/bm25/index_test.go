@@ -130,3 +130,52 @@ func TestBM25EdgeCases(t *testing.T) {
 		t.Fatalf("topK=0 should return empty, got %+v", res)
 	}
 }
+
+func TestBM25DuplicateIDOverwriteLeavesNoGhostPostings(t *testing.T) {
+	idx := bm25.NewIndex()
+	idx.Add(model.Chunk{ID: 7, FilePath: "old.go", SymbolName: "LegacyParser", Code: "func LegacyParser() {}"})
+	idx.Add(model.Chunk{ID: 7, FilePath: "new.go", SymbolName: "ModernRouter", Code: "func ModernRouter() {}"})
+
+	if idx.ActiveDocs() != 1 || idx.TombstoneCount() != 0 {
+		t.Fatalf("expected active=1 tombstones=0 after ID overwrite, got %d / %d", idx.ActiveDocs(), idx.TombstoneCount())
+	}
+	if res := idx.Search("LegacyParser", 5); len(res) != 0 {
+		t.Fatalf("ghost posting from overwritten ID leaked into search: %+v", res)
+	}
+	if res := idx.Search("ModernRouter", 5); len(res) != 1 || res[0].DocID != 7 {
+		t.Fatalf("expected DocID 7 for ModernRouter, got %+v", res)
+	}
+}
+
+func TestBM25LengthNormalizationAndDeleteAllRecovery(t *testing.T) {
+	idx := bm25.NewIndex()
+
+	// Short focused chunk vs. long noisy chunk both mentioning "deadlock" once.
+	idx.Add(model.Chunk{ID: 1, FilePath: "a.go", SymbolName: "Check", Code: "func Check() { deadlock() }"})
+	noisy := "func Bloat() { deadlock() "
+	for i := 0; i < 60; i++ {
+		noisy += "paddingToken extraNoise "
+	}
+	noisy += "}"
+	idx.Add(model.Chunk{ID: 2, FilePath: "b.go", SymbolName: "Bloat", Code: noisy})
+
+	res := idx.Search("deadlock", 5)
+	if len(res) != 2 || res[0].DocID != 1 {
+		t.Fatalf("expected shorter focused DocID 1 above bloated DocID 2, got %+v", res)
+	}
+
+	// Delete every single document, compact to zero, then re-insert and verify no NaN/div-by-zero.
+	idx.Delete(1)
+	idx.Delete(2)
+	if idx.ActiveDocs() != 0 || idx.Search("deadlock", 5) != nil {
+		t.Fatalf("expected empty search after deleting all docs")
+	}
+	if purged := idx.Compact(); purged != 2 || idx.TotalDocs() != 0 {
+		t.Fatalf("expected 2 purged and 0 total docs, got purged=%d total=%d", purged, idx.TotalDocs())
+	}
+	idx.Add(model.Chunk{ID: 3, FilePath: "c.go", SymbolName: "FreshStart", Code: "func FreshStart() { deadlock() }"})
+	resAfter := idx.Search("deadlock", 5)
+	if len(resAfter) != 1 || resAfter[0].DocID != 3 || resAfter[0].Score <= 0 {
+		t.Fatalf("expected healthy recovery after full wipe, got %+v", resAfter)
+	}
+}
