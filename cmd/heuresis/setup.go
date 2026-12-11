@@ -5,7 +5,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 
@@ -31,7 +33,7 @@ func runSetup(ctx context.Context, in io.Reader, out io.Writer, opts *globalOpts
 
 	// Step 1: Check Ollama binary / service.
 	fmt.Fprintf(out, "%s Checking Ollama runtime... ", styleCyan("[1/2]"))
-	ollamaPath, lookErr := exec.LookPath("ollama")
+	ollamaPath, lookErr := findOllamaBinary()
 	if lookErr == nil {
 		fmt.Fprintln(out, styleGreen("✓ installed"))
 	} else {
@@ -47,7 +49,11 @@ func runSetup(ctx context.Context, in io.Reader, out io.Writer, opts *globalOpts
 			return nil
 		}
 		fmt.Fprintf(out, "      %s Ollama installed\n", styleGreen("✓"))
-		ollamaPath = "ollama"
+		ollamaPath, lookErr = findOllamaBinary()
+		if lookErr != nil {
+			fmt.Fprintf(out, "\n%s Open a new terminal so PATH refreshes, then re-run %s to pull %s.\n\n", styleYellow("!"), styleBold("heuresis setup"), styleBold(modelName))
+			return nil
+		}
 	}
 
 	// Step 2: Check / pull embedding model.
@@ -122,4 +128,19 @@ func hasOllamaModel(ctx context.Context, ollamaPath, modelName string) bool {
 		}
 	}
 	return false
+}
+
+func findOllamaBinary() (string, error) {
+	if p, err := exec.LookPath("ollama"); err == nil {
+		return p, nil
+	}
+	if runtime.GOOS == "windows" {
+		if localAppData := os.Getenv("LOCALAPPDATA"); localAppData != "" {
+			candidate := filepath.Join(localAppData, "Programs", "Ollama", "ollama.exe")
+			if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+				return candidate, nil
+			}
+		}
+	}
+	return "", exec.ErrNotFound
 }
