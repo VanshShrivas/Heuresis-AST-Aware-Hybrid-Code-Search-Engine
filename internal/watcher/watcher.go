@@ -208,6 +208,11 @@ func (w *Watcher) Run(ctx context.Context) error {
 				}
 			}
 
+			if filepath.Base(absPath) == ".gitignore" {
+				w.reloadIgnores()
+				continue
+			}
+
 			if w.matcher.IsIgnored(relSlash, false) {
 				continue
 			}
@@ -262,7 +267,9 @@ func (w *Watcher) watchTree(fsw *fsnotify.Watcher, rootDir string, scheduleFiles
 			if relSlash != "." && relSlash != "" && w.matcher.IsIgnored(relSlash, true) {
 				return filepath.SkipDir
 			}
-			w.matcher.LoadDir(p)
+			if p != w.cleanRoot {
+				w.matcher.LoadDir(p)
+			}
 			_ = fsw.Add(p)
 			return nil
 		}
@@ -338,6 +345,25 @@ func (w *Watcher) processFile(ctx context.Context, absPath string) bool {
 		Elapsed:         rep.Elapsed,
 	})
 	return true
+}
+
+func (w *Watcher) reloadIgnores() {
+	m := ast.LoadIgnoreMatcher(w.cleanRoot)
+	_ = filepath.WalkDir(w.cleanRoot, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || !d.IsDir() || p == w.cleanRoot {
+			return nil
+		}
+		relSlash, ok := w.relPath(p)
+		if !ok {
+			return nil
+		}
+		if m.IsIgnored(relSlash, true) {
+			return filepath.SkipDir
+		}
+		m.LoadDir(p)
+		return nil
+	})
+	w.matcher = m
 }
 
 func (w *Watcher) relPath(absPath string) (string, bool) {

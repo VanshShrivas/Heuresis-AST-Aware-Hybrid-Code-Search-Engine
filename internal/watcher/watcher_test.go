@@ -190,3 +190,45 @@ func TestWatcherDirectoryRemoveCleansChunks(t *testing.T) {
 	cancel()
 	<-done
 }
+
+func TestWatcherReloadsEditedGitignore(t *testing.T) {
+	tmp := t.TempDir()
+	mustWrite(t, filepath.Join(tmp, "init.go"), "package p\nfunc InitOne() {}\n")
+
+	eng := search.NewEngine(embed.NewMockEmbedder(32), search.EngineConfig{WorkspacePath: tmp})
+	if _, err := eng.IndexWorkspace(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+
+	w, err := watcher.New(eng, watcher.Options{
+		WorkspaceRoot:    tmp,
+		DebounceWindow:   80 * time.Millisecond,
+		DisableDiskFlush: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx) }()
+	waitFor(t, 2*time.Second, "watcher ready", w.Ready)
+
+	// Add a new .gitignore rule mid-session, then create a matching file and a normal file.
+	mustWrite(t, filepath.Join(tmp, ".gitignore"), "skip_me.go\n")
+	time.Sleep(80 * time.Millisecond)
+	mustWrite(t, filepath.Join(tmp, "skip_me.go"), "package p\nfunc ShouldBeSkipped() {}\n")
+	mustWrite(t, filepath.Join(tmp, "keep_me.go"), "package p\nfunc ShouldBeIndexed() {}\n")
+
+	waitFor(t, 2*time.Second, "ShouldBeIndexed present", func() bool {
+		_, found := eng.GetSymbolContext("ShouldBeIndexed", "keep_me.go")
+		return found
+	})
+	if _, found := eng.GetSymbolContext("ShouldBeSkipped", "skip_me.go"); found {
+		t.Fatal("newly gitignored file was indexed after .gitignore update")
+	}
+
+	cancel()
+	<-done
+}
