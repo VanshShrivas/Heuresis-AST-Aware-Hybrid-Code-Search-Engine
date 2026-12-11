@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/heuresis/heuresis/internal/ast"
@@ -322,6 +323,44 @@ func (e *Engine) DeleteFile(relPath string) int {
 	e.maybeCompactLocked()
 	e.lastSync = time.Now()
 	e.resultCache.Clear()
+	return deleted
+}
+
+// DeletePrefix tombstones all active chunks under a removed or renamed directory.
+func (e *Engine) DeletePrefix(dirPrefix string) int {
+	prefix := strings.TrimSuffix(filepath.ToSlash(dirPrefix), "/")
+	if prefix == "" || prefix == "." {
+		return 0
+	}
+	prefix += "/"
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	deleted := 0
+	for rel, ids := range e.fileChunks {
+		if !strings.HasPrefix(rel, prefix) {
+			continue
+		}
+		for _, id := range ids {
+			if ch, ok := e.chunks[id]; ok && !ch.Deleted {
+				ch.Deleted = true
+				e.chunks[id] = ch
+				if curID, match := e.hashToID[ch.ContentHash]; match && curID == id {
+					delete(e.hashToID, ch.ContentHash)
+				}
+				e.bm25Idx.Delete(id)
+				e.hnswGraph.Delete(id)
+				deleted++
+			}
+		}
+		delete(e.fileChunks, rel)
+	}
+	if deleted > 0 {
+		e.maybeCompactLocked()
+		e.lastSync = time.Now()
+		e.resultCache.Clear()
+	}
 	return deleted
 }
 

@@ -211,6 +211,12 @@ func (w *Watcher) Run(ctx context.Context) error {
 				continue
 			}
 			if !ast.IsSupportedFile(absPath) {
+				if ev.Op.Has(fsnotify.Remove) || ev.Op.Has(fsnotify.Rename) {
+					if deleted := w.engine.DeletePrefix(relSlash); deleted > 0 {
+						w.emit(Event{RelPath: relSlash, Action: "deleted", ChunksDeleted: deleted})
+						armFlush()
+					}
+				}
 				continue
 			}
 

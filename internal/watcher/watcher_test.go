@@ -149,3 +149,44 @@ func waitFor(t *testing.T, timeout time.Duration, desc string, cond func() bool)
 	}
 	t.Fatalf("timed out waiting for %s", desc)
 }
+
+func TestWatcherDirectoryRemoveCleansChunks(t *testing.T) {
+	tmp := t.TempDir()
+	subDir := filepath.Join(tmp, "oldpkg")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(subDir, "item.go"), "package oldpkg\nfunc ZombieDirSymbol() {}\n")
+
+	eng := search.NewEngine(embed.NewMockEmbedder(32), search.EngineConfig{WorkspacePath: tmp})
+	if _, err := eng.IndexWorkspace(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+
+	w, err := watcher.New(eng, watcher.Options{
+		WorkspaceRoot:    tmp,
+		DebounceWindow:   80 * time.Millisecond,
+		DisableDiskFlush: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx) }()
+	waitFor(t, 2*time.Second, "watcher ready", w.Ready)
+
+	// Rename the whole folder out of its old path (Windows/OS emits Rename for the dir, not per-file).
+	if err := os.Rename(subDir, filepath.Join(tmp, "renamedpkg")); err != nil {
+		t.Fatal(err)
+	}
+
+	waitFor(t, 2*time.Second, "oldpkg/item.go removed from index", func() bool {
+		_, found := eng.GetSymbolContext("ZombieDirSymbol", "oldpkg/item.go")
+		return !found
+	})
+	cancel()
+	<-done
+}
