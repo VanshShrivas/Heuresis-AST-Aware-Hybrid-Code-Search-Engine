@@ -18,7 +18,7 @@ const titleBanner = ` ....    ....  ............ ....     .... ...........   ...
  ....    ....  ....         .....   ..... ....   .....  ....         ....    ....  .... ...     ....
  ....    ....  ............  ..........   ....     .... ............  ..........   .... ........... `
 
-var colorEnabled = true
+var colorEnabled = false
 
 func initColor(noColorFlag bool) {
 	if noColorFlag || os.Getenv("NO_COLOR") != "" || !isTerminal(os.Stdout) {
