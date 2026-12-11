@@ -16,7 +16,7 @@ import (
 
 const (
 	DefaultOllamaURL   = "http://localhost:11434"
-	DefaultOllamaModel = "nomic-embed-text"
+	DefaultOllamaModel = "qwen3-embedding:0.6b"
 	DefaultBatchSize   = 32
 	DefaultTimeout     = 30 * time.Second
 	DefaultMaxRetries  = 2
