@@ -1,8 +1,10 @@
 package watcher
 
 import (
+	"context"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"time"
@@ -109,6 +111,73 @@ func (w *Watcher) watchTree(fsw *fsnotify.Watcher, rootDir string, scheduleFiles
 		}
 		return nil
 	})
+}
+
+// processFile reconciles a single debounced file path against Engine, handling deletions,
+// zero-byte truncations, size/binary guards, and incremental AST+embedding patches.
+// Returns true when the index state changed and should be flushed to disk.
+func (w *Watcher) processFile(ctx context.Context, absPath string) bool {
+	relSlash, ok := w.relPath(absPath)
+	if !ok {
+		return false
+	}
+
+	info, err := os.Stat(absPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			start := time.Now()
+			deleted := w.engine.DeleteFile(relSlash)
+			if deleted > 0 {
+				w.emit(Event{
+					RelPath:       relSlash,
+					Action:        "deleted",
+					ChunksDeleted: deleted,
+					Elapsed:       time.Since(start),
+				})
+				return true
+			}
+		}
+		return false
+	}
+
+	if info.IsDir() || !info.Mode().IsRegular() {
+		return false
+	}
+	if info.Size() == 0 {
+		if deleted := w.engine.DeleteFile(relSlash); deleted > 0 {
+			w.emit(Event{RelPath: relSlash, Action: "deleted", ChunksDeleted: deleted})
+			return true
+		}
+		return false
+	}
+	if info.Size() > w.opts.MaxFileSizeBytes {
+		return false
+	}
+	if isBin, binErr := ast.IsBinaryFile(absPath); binErr != nil || isBin {
+		return false
+	}
+
+	rep, patchErr := w.engine.PatchFile(ctx, absPath, relSlash)
+	if patchErr != nil {
+		if ctx.Err() == nil {
+			w.emit(Event{RelPath: relSlash, Action: "error", Err: patchErr})
+		}
+		return false
+	}
+	if rep.ChunksAdded == 0 && rep.ChunksDeleted == 0 {
+		return false
+	}
+
+	w.emit(Event{
+		RelPath:         relSlash,
+		Action:          "patched",
+		ChunksAdded:     rep.ChunksAdded,
+		ChunksDeleted:   rep.ChunksDeleted,
+		ChunksUnchanged: rep.ChunksUnchanged,
+		Compacted:       rep.Compacted,
+		Elapsed:         rep.Elapsed,
+	})
+	return true
 }
 
 func (w *Watcher) relPath(absPath string) (string, bool) {
