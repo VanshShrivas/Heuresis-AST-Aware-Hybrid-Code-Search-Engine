@@ -117,6 +117,9 @@ func (e *Engine) IndexWorkspace(ctx context.Context, force bool) (IndexReport, e
 	embeddingOffline := false
 	embeddedCount := 0
 	if len(toEmbedTexts) > 0 {
+		if e.cfg.OnProgress != nil {
+			e.cfg.OnProgress("embed", 0, len(toEmbedTexts))
+		}
 		const batchSize = embed.DefaultBatchSize
 		for bStart := 0; bStart < len(toEmbedTexts); bStart += batchSize {
 			bEnd := bStart + batchSize

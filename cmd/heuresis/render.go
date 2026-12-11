@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/heuresis/heuresis/internal/model"
@@ -59,11 +60,20 @@ func renderBanner() string {
 	return styleCyan(titleBanner) + "\n"
 }
 
+var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+
 type progressRenderer struct {
+	mu        sync.Mutex
 	w         io.Writer
 	isTTY     bool
-	lastStage string
+	stage     string
+	done      int
+	total     int
+	spinIdx   int
+	startedAt time.Time
 	active    bool
+	stopCh    chan struct{}
+	doneCh    chan struct{}
 }
 
 func newProgressRenderer(w io.Writer) *progressRenderer {
@@ -71,38 +81,91 @@ func newProgressRenderer(w io.Writer) *progressRenderer {
 	if f, ok := w.(*os.File); ok {
 		tty = isTerminal(f)
 	}
-	return &progressRenderer{w: w, isTTY: tty}
+	return &progressRenderer{w: w, isTTY: tty, startedAt: time.Now()}
+}
+
+func (p *progressRenderer) startTickerLocked() {
+	if p.stopCh != nil {
+		return
+	}
+	p.stopCh = make(chan struct{})
+	p.doneCh = make(chan struct{})
+	go func(stopCh, doneCh chan struct{}) {
+		defer close(doneCh)
+		ticker := time.NewTicker(120 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				p.mu.Lock()
+				if p.active {
+					p.spinIdx = (p.spinIdx + 1) % len(spinnerFrames)
+					p.drawLocked()
+				}
+				p.mu.Unlock()
+			}
+		}
+	}(p.stopCh, p.doneCh)
 }
 
 func (p *progressRenderer) Update(stage string, done, total int) {
 	if !p.isTTY {
 		return
 	}
-	if p.lastStage != "" && p.lastStage != stage {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.stage != "" && p.stage != stage {
 		fmt.Fprintln(p.w)
 	}
-	p.lastStage = stage
+	p.stage = stage
+	p.done = done
+	p.total = total
 	p.active = true
+	p.startTickerLocked()
+	p.drawLocked()
+}
 
-	switch stage {
+func (p *progressRenderer) drawLocked() {
+	spin := styleCyan(spinnerFrames[p.spinIdx])
+	elapsed := styleDim(fmt.Sprintf("%.1fs", time.Since(p.startedAt).Seconds()))
+
+	switch p.stage {
 	case "parse":
-		fmt.Fprintf(p.w, "\r  %s %d files · %d chunks   ", styleDim("Parsing AST..."), done, total)
+		fmt.Fprintf(p.w, "\r  %s %s %d files · %d chunks  %s   ", spin, styleDim("Parsing AST..."), p.done, p.total, elapsed)
 	case "embed":
-		bar := renderBar(done, total, 24)
+		bar := renderBar(p.done, p.total, 24)
 		pct := 0
-		if total > 0 {
-			pct = (done * 100) / total
+		if p.total > 0 {
+			pct = (p.done * 100) / p.total
 		}
-		fmt.Fprintf(p.w, "\r  %s %s %3d%%  %d/%d chunks   ", styleDim("Embedding     "), bar, pct, done, total)
+		fmt.Fprintf(p.w, "\r  %s %s %s %3d%%  %d/%d chunks  %s   ", spin, styleDim("Embedding"), bar, pct, p.done, p.total, elapsed)
 	case "build":
-		fmt.Fprintf(p.w, "\r  %s %d chunks...   ", styleDim("Building BM25 + HNSW"), total)
+		fmt.Fprintf(p.w, "\r  %s %s %d chunks...  %s   ", spin, styleDim("Building BM25 + HNSW"), p.total, elapsed)
 	}
 }
 
 func (p *progressRenderer) Finish() {
-	if p.isTTY && p.active {
+	if !p.isTTY {
+		return
+	}
+	p.mu.Lock()
+	stopCh := p.stopCh
+	doneCh := p.doneCh
+	p.stopCh = nil
+	p.doneCh = nil
+	wasActive := p.active
+	p.active = false
+	p.mu.Unlock()
+
+	if stopCh != nil {
+		close(stopCh)
+		<-doneCh
+	}
+	if wasActive {
 		fmt.Fprintln(p.w)
-		p.active = false
 	}
 }
 
