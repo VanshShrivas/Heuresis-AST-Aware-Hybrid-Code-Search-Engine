@@ -24,8 +24,9 @@ var (
 )
 
 type binWriter struct {
-	w   io.Writer
-	err error
+	w       io.Writer
+	scratch [8]byte
+	err     error
 }
 
 func (bw *binWriter) writeBytes(b []byte) {
@@ -39,18 +40,16 @@ func (bw *binWriter) writeUint8(v uint8) {
 	if bw.err != nil {
 		return
 	}
-	var buf [1]byte
-	buf[0] = v
-	_, bw.err = bw.w.Write(buf[:])
+	bw.scratch[0] = v
+	_, bw.err = bw.w.Write(bw.scratch[:1])
 }
 
 func (bw *binWriter) writeUint32(v uint32) {
 	if bw.err != nil {
 		return
 	}
-	var buf [4]byte
-	binary.LittleEndian.PutUint32(buf[:], v)
-	_, bw.err = bw.w.Write(buf[:])
+	binary.LittleEndian.PutUint32(bw.scratch[:4], v)
+	_, bw.err = bw.w.Write(bw.scratch[:4])
 }
 
 func (bw *binWriter) writeInt32(v int32) { bw.writeUint32(uint32(v)) }
@@ -59,9 +58,8 @@ func (bw *binWriter) writeUint64(v uint64) {
 	if bw.err != nil {
 		return
 	}
-	var buf [8]byte
-	binary.LittleEndian.PutUint64(buf[:], v)
-	_, bw.err = bw.w.Write(buf[:])
+	binary.LittleEndian.PutUint64(bw.scratch[:8], v)
+	_, bw.err = bw.w.Write(bw.scratch[:8])
 }
 
 func (bw *binWriter) writeInt64(v int64) { bw.writeUint64(uint64(v)) }
@@ -77,8 +75,9 @@ func (bw *binWriter) writeString(s string) {
 }
 
 type binReader struct {
-	r   io.Reader
-	err error
+	r       io.Reader
+	scratch [8]byte
+	err     error
 }
 
 func (br *binReader) readFull(dst []byte) {
@@ -89,23 +88,20 @@ func (br *binReader) readFull(dst []byte) {
 }
 
 func (br *binReader) readUint8() uint8 {
-	var buf [1]byte
-	br.readFull(buf[:])
-	return buf[0]
+	br.readFull(br.scratch[:1])
+	return br.scratch[0]
 }
 
 func (br *binReader) readUint32() uint32 {
-	var buf [4]byte
-	br.readFull(buf[:])
-	return binary.LittleEndian.Uint32(buf[:])
+	br.readFull(br.scratch[:4])
+	return binary.LittleEndian.Uint32(br.scratch[:4])
 }
 
 func (br *binReader) readInt32() int32 { return int32(br.readUint32()) }
 
 func (br *binReader) readUint64() uint64 {
-	var buf [8]byte
-	br.readFull(buf[:])
-	return binary.LittleEndian.Uint64(buf[:])
+	br.readFull(br.scratch[:8])
+	return binary.LittleEndian.Uint64(br.scratch[:8])
 }
 
 func (br *binReader) readInt64() int64 { return int64(br.readUint64()) }
