@@ -78,19 +78,28 @@ func resolveWorkspace(args []string) (string, error) {
 	return abs, nil
 }
 
-// findIndexedWorkspace walks upward from startDir looking for .heuresis/index.bin (like git finds .git/).
-func findIndexedWorkspace(startDir string) (string, bool) {
+func findIndexedWorkspace(startDir string) (string, error) {
+	if strings.TrimSpace(startDir) == "" {
+		startDir = "."
+	}
 	dir, err := filepath.Abs(startDir)
 	if err != nil {
-		return startDir, false
+		return "", fmt.Errorf("resolve path %q: %w", startDir, err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("%q is not a directory", dir)
 	}
 	for {
 		if store.Exists(dir) {
-			return dir, true
+			return dir, nil
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			return startDir, false
+			return "", fmt.Errorf("no .heuresis/index.bin found for %q (run `heuresis index` in your repository root first)", filepath.Clean(startDir))
 		}
 		dir = parent
 	}

@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -113,14 +112,14 @@ func newSearchCmd(opts *globalOpts) *cobra.Command {
 			if err != nil {
 				return err
 			}
-
-			startDir := workspacePath
-			if startDir == "" {
-				startDir = "."
+			parsedKind, err := parseSymbolKind(kind)
+			if err != nil {
+				return err
 			}
-			workspace, found := findIndexedWorkspace(startDir)
-			if !found {
-				return fmt.Errorf("no .heuresis/index.bin found (run `heuresis index` in your repository root first)")
+
+			workspace, err := findIndexedWorkspace(workspacePath)
+			if err != nil {
+				return err
 			}
 
 			embedder := opts.newEmbedder()
@@ -133,7 +132,7 @@ func newSearchCmd(opts *globalOpts) *cobra.Command {
 				Language:   lang,
 				PathPrefix: prefix,
 				FileGlob:   fileGlob,
-				SymbolKind: model.SymbolKind(kind),
+				SymbolKind: parsedKind,
 			}
 
 			start := time.Now()
@@ -169,7 +168,7 @@ func newSearchCmd(opts *globalOpts) *cobra.Command {
 	cmd.Flags().StringVar(&lang, "lang", "", "Filter by language (go, python, typescript, javascript, cpp)")
 	cmd.Flags().StringVar(&prefix, "prefix", "", "Filter by relative path prefix (e.g. internal/hnsw)")
 	cmd.Flags().StringVar(&fileGlob, "glob", "", "Filter by file glob (e.g. *_test.go)")
-	cmd.Flags().StringVar(&kind, "kind", "", "Filter by symbol kind (function, method, class, struct, interface, type)")
+	cmd.Flags().StringVar(&kind, "kind", "", "Filter by symbol kind (function, method, class, struct, interface, type, block)")
 	cmd.Flags().IntVar(&maxLines, "lines", 12, "Max code snippet lines shown per match")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output results as JSON")
 	return cmd
@@ -277,9 +276,9 @@ func newStatsCmd(opts *globalOpts) *cobra.Command {
 			if len(args) > 0 {
 				startDir = args[0]
 			}
-			workspace, found := findIndexedWorkspace(startDir)
-			if !found {
-				return fmt.Errorf("no .heuresis/index.bin found under %q (run `heuresis index` first)", filepath.Clean(startDir))
+			workspace, err := findIndexedWorkspace(startDir)
+			if err != nil {
+				return err
 			}
 
 			eng, _, err := store.LoadEngine(workspace, opts.newEmbedder(), search.EngineConfig{WorkspacePath: workspace})
@@ -301,4 +300,17 @@ func newStatsCmd(opts *globalOpts) *cobra.Command {
 
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output stats as JSON")
 	return cmd
+}
+
+func parseSymbolKind(raw string) (model.SymbolKind, error) {
+	cleaned := strings.ToLower(strings.TrimSpace(raw))
+	if cleaned == "" {
+		return "", nil
+	}
+	switch model.SymbolKind(cleaned) {
+	case model.KindFunction, model.KindMethod, model.KindClass, model.KindStruct, model.KindInterface, model.KindType, model.KindBlock:
+		return model.SymbolKind(cleaned), nil
+	default:
+		return "", fmt.Errorf("invalid symbol kind %q: expected function, method, class, struct, interface, type, or block", raw)
+	}
 }
