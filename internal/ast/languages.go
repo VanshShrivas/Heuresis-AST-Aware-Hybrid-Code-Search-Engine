@@ -65,11 +65,6 @@ var extToSpec = map[string]LanguageSpec{
 		GrammarKey:  "cpp",
 		LanguagePtr: tree_sitter_cpp.Language,
 	},
-	".cc": {
-		Name:        "cpp",
-		GrammarKey:  "cpp",
-		LanguagePtr: tree_sitter_cpp.Language,
-	},
 	".cxx": {
 		Name:        "cpp",
 		GrammarKey:  "cpp",

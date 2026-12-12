@@ -340,7 +340,7 @@ func parseLanguageFilter(raw string) (string, error) {
 		return "typescript", nil
 	case "javascript", "js", "jsx":
 		return "javascript", nil
-	case "cpp", "c++", "cc", "cxx", "c":
+	case "cpp", "c++", "cxx":
 		return "cpp", nil
 	default:
 		return "", fmt.Errorf("unsupported language %q: expected go, python, typescript, javascript, or cpp", raw)
