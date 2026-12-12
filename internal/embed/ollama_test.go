@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/heuresis/heuresis/internal/embed"
+	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/embed"
 )
 
 func TestOllamaClientBatchingAndNormalization(t *testing.T) {

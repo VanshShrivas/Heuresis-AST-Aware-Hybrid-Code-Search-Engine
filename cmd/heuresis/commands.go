@@ -8,10 +8,10 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/heuresis/heuresis/internal/model"
-	"github.com/heuresis/heuresis/internal/search"
-	"github.com/heuresis/heuresis/internal/store"
-	"github.com/heuresis/heuresis/internal/watcher"
+	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/model"
+	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/search"
+	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/store"
+	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/watcher"
 )
 
 func newIndexCmd(opts *globalOpts) *cobra.Command {

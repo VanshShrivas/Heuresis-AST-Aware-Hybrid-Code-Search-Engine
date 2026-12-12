@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/heuresis/heuresis/internal/embed"
-	"github.com/heuresis/heuresis/internal/hnsw"
-	"github.com/heuresis/heuresis/internal/model"
+	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/embed"
+	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/hnsw"
+	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/model"
 )
 
 func TestHNSWRecallVsBruteForce(t *testing.T) {

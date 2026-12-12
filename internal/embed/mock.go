@@ -4,7 +4,7 @@ import (
 	"context"
 	"hash/fnv"
 
-	"github.com/heuresis/heuresis/internal/bm25"
+	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/bm25"
 )
 
 // MockEmbedder is a deterministic, zero-network test double implementing Embedder.

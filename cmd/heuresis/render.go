@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/heuresis/heuresis/internal/model"
+	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/model"
 )
 
 const titleBanner = ` ....    ....  ............ ....     .... ...........   ............   .........   ...   .........  

@@ -5,7 +5,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/heuresis/heuresis/internal/cache"
+	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/cache"
 )
 
 func TestLRUGetPutAndEvictionOrder(t *testing.T) {

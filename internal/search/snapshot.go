@@ -4,10 +4,10 @@ import (
 	"sort"
 	"time"
 
-	"github.com/heuresis/heuresis/internal/bm25"
-	"github.com/heuresis/heuresis/internal/embed"
-	"github.com/heuresis/heuresis/internal/hnsw"
-	"github.com/heuresis/heuresis/internal/model"
+	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/bm25"
+	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/embed"
+	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/hnsw"
+	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/model"
 )
 
 // Snapshot holds the complete serializable state of Engine for binary persistence.

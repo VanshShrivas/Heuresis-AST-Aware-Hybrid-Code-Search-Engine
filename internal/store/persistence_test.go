@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/heuresis/heuresis/internal/embed"
-	"github.com/heuresis/heuresis/internal/model"
-	"github.com/heuresis/heuresis/internal/search"
-	"github.com/heuresis/heuresis/internal/store"
+	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/embed"
+	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/model"
+	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/search"
+	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/store"
 )
 
 func TestSaveAndLoadEngineRoundTrip(t *testing.T) {

@@ -4,7 +4,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/heuresis/heuresis/internal/bm25"
+	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/bm25"
 )
 
 func TestTokenizeCodeConventions(t *testing.T) {

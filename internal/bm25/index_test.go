@@ -3,8 +3,8 @@ package bm25_test
 import (
 	"testing"
 
-	"github.com/heuresis/heuresis/internal/bm25"
-	"github.com/heuresis/heuresis/internal/model"
+	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/bm25"
+	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/model"
 )
 
 func TestBM25ExactAndSubwordSearch(t *testing.T) {

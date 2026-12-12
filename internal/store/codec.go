@@ -8,10 +8,10 @@ import (
 	"io"
 	"math"
 
-	"github.com/heuresis/heuresis/internal/bm25"
-	"github.com/heuresis/heuresis/internal/hnsw"
-	"github.com/heuresis/heuresis/internal/model"
-	"github.com/heuresis/heuresis/internal/search"
+	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/bm25"
+	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/hnsw"
+	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/model"
+	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/search"
 )
 
 const (
