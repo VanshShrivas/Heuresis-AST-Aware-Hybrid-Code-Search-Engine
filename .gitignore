@@ -2,8 +2,8 @@
 .heuresis/
 
 # Compiled binaries
-heuresis
-heuresis.exe
+/heuresis
+/heuresis.exe
 *.exe
 *.test
 *.out

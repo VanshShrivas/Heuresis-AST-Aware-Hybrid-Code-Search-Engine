@@ -17,9 +17,10 @@ import (
 const (
 	DefaultOllamaURL   = "http://localhost:11434"
 	DefaultOllamaModel = "qwen3-embedding:0.6b"
-	DefaultBatchSize   = 32
-	DefaultTimeout     = 30 * time.Second
+	DefaultBatchSize   = 8
+	DefaultTimeout     = 120 * time.Second
 	DefaultMaxRetries  = 2
+	DefaultKeepAlive   = "30m"
 )
 
 // OllamaOptions configures the local Ollama HTTP embedding client.
@@ -43,8 +44,9 @@ type OllamaClient struct {
 }
 
 type ollamaEmbedRequest struct {
-	Model string   `json:"model"`
-	Input []string `json:"input"`
+	Model     string   `json:"model"`
+	Input     []string `json:"input"`
+	KeepAlive string   `json:"keep_alive,omitempty"`
 }
 
 type ollamaEmbedResponse struct {
@@ -164,8 +166,9 @@ func (c *OllamaClient) Embed(ctx context.Context, texts []string) ([][]float32, 
 
 func (c *OllamaClient) embedBatchWithRetry(ctx context.Context, batch []string) ([][]float32, error) {
 	payload, err := json.Marshal(ollamaEmbedRequest{
-		Model: c.model,
-		Input: batch,
+		Model:     c.model,
+		Input:     batch,
+		KeepAlive: DefaultKeepAlive,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("marshal embed request: %w", err)
@@ -206,8 +209,8 @@ func (c *OllamaClient) doEmbedRequest(ctx context.Context, payload []byte, expec
 		if ctx.Err() != nil {
 			return nil, false, ctx.Err()
 		}
-		// Connection refused / dial timeout -> wrap ErrOllamaUnavailable for offline fallback.
-		return nil, true, fmt.Errorf("%w: %v", ErrOllamaUnavailable, err)
+		retryable := !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled)
+		return nil, retryable, fmt.Errorf("%w: %w", ErrOllamaUnavailable, err)
 	}
 	defer resp.Body.Close()
 
