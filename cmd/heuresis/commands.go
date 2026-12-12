@@ -29,20 +29,18 @@ func newIndexCmd(opts *globalOpts) *cobra.Command {
 
 			out := cmd.OutOrStdout()
 			prog := newProgressRenderer(out)
-			embedder := opts.newEmbedder()
 			cfg := search.EngineConfig{
 				WorkspacePath: workspace,
 				OnProgress:    prog.Update,
 			}
-
 			var eng *search.Engine
 			if !force && store.Exists(workspace) {
-				if loaded, _, loadErr := store.LoadEngine(workspace, embedder, cfg); loadErr == nil {
+				if loaded, _, loadErr := opts.loadIndexedEngine(workspace, cfg); loadErr == nil {
 					eng = loaded
 				}
 			}
 			if eng == nil {
-				eng = search.NewEngine(embedder, cfg)
+				eng = search.NewEngine(opts.newEmbedder(), cfg)
 			}
 
 			rep, err := eng.IndexWorkspace(cmd.Context(), force)
@@ -122,8 +120,7 @@ func newSearchCmd(opts *globalOpts) *cobra.Command {
 				return err
 			}
 
-			embedder := opts.newEmbedder()
-			eng, _, err := store.LoadEngine(workspace, embedder, search.EngineConfig{WorkspacePath: workspace})
+			eng, _, err := opts.loadIndexedEngine(workspace, search.EngineConfig{WorkspacePath: workspace})
 			if err != nil {
 				return fmt.Errorf("load index: %w", err)
 			}
@@ -188,13 +185,12 @@ func newWatchCmd(opts *globalOpts) *cobra.Command {
 			}
 
 			out := cmd.OutOrStdout()
-			embedder := opts.newEmbedder()
 			cfg := search.EngineConfig{WorkspacePath: workspace}
 
 			var eng *search.Engine
 			if store.Exists(workspace) {
 				loadStart := time.Now()
-				loaded, size, loadErr := store.LoadEngine(workspace, embedder, cfg)
+				loaded, size, loadErr := opts.loadIndexedEngine(workspace, cfg)
 				if loadErr == nil {
 					eng = loaded
 					st := eng.Stats()
@@ -203,7 +199,7 @@ func newWatchCmd(opts *globalOpts) *cobra.Command {
 				}
 			}
 			if eng == nil {
-				eng = search.NewEngine(embedder, cfg)
+				eng = search.NewEngine(opts.newEmbedder(), cfg)
 			}
 
 			// Reconcile any edits made while closed (e.g. crash before rename or git pull).
@@ -281,7 +277,7 @@ func newStatsCmd(opts *globalOpts) *cobra.Command {
 				return err
 			}
 
-			eng, _, err := store.LoadEngine(workspace, opts.newEmbedder(), search.EngineConfig{WorkspacePath: workspace})
+			eng, _, err := opts.loadIndexedEngine(workspace, search.EngineConfig{WorkspacePath: workspace})
 			if err != nil {
 				return fmt.Errorf("load index: %w", err)
 			}

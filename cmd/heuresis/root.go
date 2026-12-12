@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/heuresis/heuresis/internal/embed"
+	"github.com/heuresis/heuresis/internal/search"
 	"github.com/heuresis/heuresis/internal/store"
 )
 
@@ -56,6 +57,27 @@ func (o *globalOpts) newEmbedder() *embed.OllamaClient {
 		BaseURL: o.ollamaURL,
 		Model:   o.model,
 	})
+}
+
+func (o *globalOpts) loadIndexedEngine(workspace string, cfg search.EngineConfig) (*search.Engine, int64, error) {
+	if cfg.WorkspacePath == "" {
+		cfg.WorkspacePath = workspace
+	}
+	snap, size, err := store.Load(store.IndexPath(workspace))
+	if err != nil {
+		return nil, 0, err
+	}
+	modelName := strings.TrimSpace(o.model)
+	if modelName == "" && strings.TrimSpace(os.Getenv("HEURESIS_EMBED_MODEL")) == "" && snap.EmbeddingModel != "" {
+		modelName = snap.EmbeddingModel
+	}
+	embedder := embed.NewOllamaClient(embed.OllamaOptions{
+		BaseURL: o.ollamaURL,
+		Model:   modelName,
+	})
+	eng := search.LoadSnapshot(snap, embedder, cfg)
+	eng.SetIndexSizeBytes(size)
+	return eng, size, nil
 }
 
 // resolveWorkspace resolves an optional path argument (defaulting to ".") to an absolute path.

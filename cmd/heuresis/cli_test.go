@@ -269,3 +269,64 @@ func TestCLIBannerAndSetupDecline(t *testing.T) {
 		t.Fatal("expected 'n' to return false")
 	}
 }
+
+func TestCLISearchAndWatchAdoptStoredModel(t *testing.T) {
+	mock := embed.NewMockEmbedder(12)
+	var seenModels []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/embed" {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			Model string   `json:"model"`
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		seenModels = append(seenModels, req.Model)
+		vecs, _ := mock.Embed(r.Context(), req.Input)
+		_ = json.NewEncoder(w).Encode(map[string]any{"embeddings": vecs})
+	}))
+	t.Cleanup(srv.Close)
+
+	repo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\nfunc HandleLogin() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := execCLI(t, context.Background(), "", "--no-color", "--ollama-url", srv.URL, "--model", "nomic-embed-text", "index", repo); err != nil {
+		t.Fatalf("index with custom model: %v", err)
+	}
+
+	// Search without --model must automatically reuse nomic-embed-text from index.bin.
+	searchOut, err := execCLI(t, context.Background(), "", "--no-color", "--ollama-url", srv.URL, "search", "HandleLogin", "--path", repo, "--json")
+	if err != nil {
+		t.Fatalf("search without --model: %v", err)
+	}
+	var payload struct {
+		Mode model.SearchMode `json:"mode"`
+	}
+	if err := json.Unmarshal([]byte(searchOut), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Mode != model.ModeHybrid {
+		t.Fatalf("mode = %q, want hybrid", payload.Mode)
+	}
+	for _, m := range seenModels {
+		if m != "nomic-embed-text" {
+			t.Fatalf("expected all embed requests to use nomic-embed-text, saw %q", m)
+		}
+	}
+
+	// Watch without --model must not wipe cached vectors by switching to default model.
+	beforeCalls := len(seenModels)
+	ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+	defer cancel()
+	_, _ = execCLI(t, ctx, "", "--no-color", "--ollama-url", srv.URL, "watch", repo)
+	if len(seenModels) != beforeCalls {
+		t.Fatalf("watch re-embedded chunks when model matched stored index (calls %d -> %d)", beforeCalls, len(seenModels))
+	}
+}
