@@ -143,6 +143,15 @@ func TestCLISearchRejectsInvalidKindAndMissingSubpath(t *testing.T) {
 		t.Fatal("expected error for invalid --kind 'func', got nil")
 	}
 
+	// Unsupported --lang should fail explicitly; shorthand alias (golang) should normalize to go.
+	if _, err := execCLI(t, context.Background(), "", "--no-color", "--ollama-url", srv.URL, "search", "Hello", "--path", repo, "--lang", "rust"); err == nil {
+		t.Fatal("expected error for unsupported --lang 'rust', got nil")
+	}
+	aliasOut, err := execCLI(t, context.Background(), "", "--no-color", "--ollama-url", srv.URL, "search", "Hello", "--path", repo, "--lang", "golang")
+	if err != nil || !strings.Contains(aliasOut, "Hello") {
+		t.Fatalf("expected --lang golang alias to match Hello, err=%v out=%s", err, aliasOut)
+	}
+
 	// Non-existent child path inside an indexed parent repo must fail instead of walking up to parent.
 	missingChild := filepath.Join(repo, "does_not_exist")
 	if _, err := execCLI(t, context.Background(), "", "--no-color", "--ollama-url", srv.URL, "search", "Hello", "--path", missingChild); err == nil {

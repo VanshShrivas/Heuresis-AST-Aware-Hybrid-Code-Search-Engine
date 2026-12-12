@@ -124,6 +124,10 @@ func newSearchCmd(opts *globalOpts) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			parsedLang, err := parseLanguageFilter(lang)
+			if err != nil {
+				return err
+			}
 
 			workspace, err := findIndexedWorkspace(workspacePath)
 			if err != nil {
@@ -136,7 +140,7 @@ func newSearchCmd(opts *globalOpts) *cobra.Command {
 			}
 
 			filter := model.SearchFilter{
-				Language:   lang,
+				Language:   parsedLang,
 				PathPrefix: prefix,
 				FileGlob:   fileGlob,
 				SymbolKind: parsedKind,
@@ -320,5 +324,25 @@ func parseSymbolKind(raw string) (model.SymbolKind, error) {
 		return model.SymbolKind(cleaned), nil
 	default:
 		return "", fmt.Errorf("invalid symbol kind %q: expected function, method, class, struct, interface, type, or block", raw)
+	}
+}
+
+func parseLanguageFilter(raw string) (string, error) {
+	cleaned := strings.ToLower(strings.TrimSpace(raw))
+	switch cleaned {
+	case "":
+		return "", nil
+	case "go", "golang":
+		return "go", nil
+	case "python", "py":
+		return "python", nil
+	case "typescript", "ts", "tsx":
+		return "typescript", nil
+	case "javascript", "js", "jsx":
+		return "javascript", nil
+	case "cpp", "c++", "cc", "cxx", "c":
+		return "cpp", nil
+	default:
+		return "", fmt.Errorf("unsupported language %q: expected go, python, typescript, javascript, or cpp", raw)
 	}
 }
