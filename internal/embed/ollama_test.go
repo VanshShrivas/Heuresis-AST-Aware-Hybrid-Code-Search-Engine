@@ -202,6 +202,30 @@ func TestOllamaClient404FailsFastAndBadCountAndZeroNorm(t *testing.T) {
 			t.Fatalf("zero[%d] = %v after NormalizeL2, want 0", i, v)
 		}
 	}
+
+	// 5. HTTP client timeout must not retry (avoids 3x timeout stall).
+	var timeoutHits atomic.Int32
+	srvSlow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		timeoutHits.Add(1)
+		select {
+		case <-r.Context().Done():
+		case <-time.After(500 * time.Millisecond):
+		}
+	}))
+	defer srvSlow.Close()
+
+	cTimeout := embed.NewOllamaClient(embed.OllamaOptions{
+		BaseURL:    srvSlow.URL,
+		Timeout:    60 * time.Millisecond,
+		MaxRetries: 2,
+	})
+	_, err = cTimeout.EmbedOne(context.Background(), "slow")
+	if !errors.Is(err, embed.ErrOllamaUnavailable) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected ErrOllamaUnavailable + DeadlineExceeded, got %v", err)
+	}
+	if got := timeoutHits.Load(); got != 1 {
+		t.Fatalf("expected timeout to stop after 1 attempt, got %d", got)
+	}
 }
 
 func dot(a, b []float32) float32 {

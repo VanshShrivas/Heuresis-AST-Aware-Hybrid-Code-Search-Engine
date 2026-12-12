@@ -209,8 +209,8 @@ func (c *OllamaClient) doEmbedRequest(ctx context.Context, payload []byte, expec
 		if ctx.Err() != nil {
 			return nil, false, ctx.Err()
 		}
-		// Connection refused / dial timeout -> wrap ErrOllamaUnavailable for offline fallback.
-		return nil, true, fmt.Errorf("%w: %v", ErrOllamaUnavailable, err)
+		retryable := !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled)
+		return nil, retryable, fmt.Errorf("%w: %w", ErrOllamaUnavailable, err)
 	}
 	defer resp.Body.Close()
 
