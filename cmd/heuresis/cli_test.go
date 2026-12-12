@@ -15,6 +15,7 @@ import (
 
 	"github.com/heuresis/heuresis/internal/embed"
 	"github.com/heuresis/heuresis/internal/model"
+	"github.com/heuresis/heuresis/internal/store"
 )
 
 func startFakeOllama(t *testing.T) *httptest.Server {
@@ -328,5 +329,46 @@ func TestCLISearchAndWatchAdoptStoredModel(t *testing.T) {
 	_, _ = execCLI(t, ctx, "", "--no-color", "--ollama-url", srv.URL, "watch", repo)
 	if len(seenModels) != beforeCalls {
 		t.Fatalf("watch re-embedded chunks when model matched stored index (calls %d -> %d)", beforeCalls, len(seenModels))
+	}
+}
+
+func TestCLIIndexSkipsNoOpRewriteAndWarnsOnCorruptIndex(t *testing.T) {
+	srv := startFakeOllama(t)
+	repo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repo, "lib.go"), []byte("package lib\nfunc Calc() int { return 42 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := execCLI(t, context.Background(), "", "--no-color", "--ollama-url", srv.URL, "index", repo); err != nil {
+		t.Fatalf("first index: %v", err)
+	}
+
+	idxPath := store.IndexPath(repo)
+	oldTime := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	if err := os.Chtimes(idxPath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := execCLI(t, context.Background(), "", "--no-color", "--ollama-url", srv.URL, "index", repo); err != nil {
+		t.Fatalf("no-op second index: %v", err)
+	}
+	info, err := os.Stat(idxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(oldTime) {
+		t.Fatalf("no-op index rewrote index.bin: modtime changed from %v to %v", oldTime, info.ModTime())
+	}
+
+	// Corrupt index.bin and verify index warns before rebuilding cleanly.
+	if err := os.WriteFile(idxPath, []byte("corrupt-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := execCLI(t, context.Background(), "", "--no-color", "--ollama-url", srv.URL, "index", repo)
+	if err != nil {
+		t.Fatalf("rebuild after corruption: %v", err)
+	}
+	if !strings.Contains(out, "could not be loaded") {
+		t.Fatalf("expected corruption warning in output, got:\n%s", out)
 	}
 }

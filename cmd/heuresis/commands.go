@@ -33,10 +33,17 @@ func newIndexCmd(opts *globalOpts) *cobra.Command {
 				WorkspacePath: workspace,
 				OnProgress:    prog.Update,
 			}
-			var eng *search.Engine
+			var (
+				eng          *search.Engine
+				existingSize int64
+			)
 			if !force && store.Exists(workspace) {
-				if loaded, _, loadErr := opts.loadIndexedEngine(workspace, cfg); loadErr == nil {
+				loaded, size, loadErr := opts.loadIndexedEngine(workspace, cfg)
+				if loadErr == nil {
 					eng = loaded
+					existingSize = size
+				} else {
+					fmt.Fprintf(out, "%s Existing index could not be loaded (%v) — rebuilding from scratch.\n", styleYellow("!"), loadErr)
 				}
 			}
 			if eng == nil {
@@ -49,9 +56,12 @@ func newIndexCmd(opts *globalOpts) *cobra.Command {
 				return err
 			}
 
-			sizeBytes, err := store.SaveEngine(workspace, eng)
-			if err != nil {
-				return err
+			sizeBytes := existingSize
+			if rep.Changed || existingSize == 0 || !store.Exists(workspace) {
+				sizeBytes, err = store.SaveEngine(workspace, eng)
+				if err != nil {
+					return err
+				}
 			}
 
 			if rep.EmbeddingOffline {
@@ -196,6 +206,8 @@ func newWatchCmd(opts *globalOpts) *cobra.Command {
 					st := eng.Stats()
 					fmt.Fprintf(out, "%s Loaded .heuresis/index.bin (%d chunks, %s) in %s\n",
 						styleGreen("✓"), st.ActiveChunks, formatBytes(size), time.Since(loadStart).Round(100*time.Microsecond))
+				} else {
+					fmt.Fprintf(out, "%s Existing index could not be loaded (%v) — rebuilding from scratch.\n", styleYellow("!"), loadErr)
 				}
 			}
 			if eng == nil {
