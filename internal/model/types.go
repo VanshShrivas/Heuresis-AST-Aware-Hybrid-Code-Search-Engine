@@ -47,6 +47,41 @@ func ParseSearchMode(raw string) (SearchMode, error) {
 	}
 }
 
+// ParseSymbolKind validates and normalizes an optional symbol kind filter.
+func ParseSymbolKind(raw string) (SymbolKind, error) {
+	cleaned := strings.ToLower(strings.TrimSpace(raw))
+	if cleaned == "" {
+		return "", nil
+	}
+	switch SymbolKind(cleaned) {
+	case KindFunction, KindMethod, KindClass, KindStruct, KindInterface, KindType, KindBlock:
+		return SymbolKind(cleaned), nil
+	default:
+		return "", fmt.Errorf("invalid symbol kind %q: expected function, method, class, struct, interface, type, or block", raw)
+	}
+}
+
+// ParseLanguage validates and normalizes an optional language filter alias.
+func ParseLanguage(raw string) (string, error) {
+	cleaned := strings.ToLower(strings.TrimSpace(raw))
+	switch cleaned {
+	case "":
+		return "", nil
+	case "go", "golang":
+		return "go", nil
+	case "python", "py":
+		return "python", nil
+	case "typescript", "ts", "tsx":
+		return "typescript", nil
+	case "javascript", "js", "jsx":
+		return "javascript", nil
+	case "cpp", "c++", "cxx":
+		return "cpp", nil
+	default:
+		return "", fmt.Errorf("unsupported language %q: expected go, python, typescript, javascript, or cpp", raw)
+	}
+}
+
 // Chunk represents a single AST-extracted code unit ready for indexing and retrieval.
 type Chunk struct {
 	ID           ChunkID    `json:"id"`

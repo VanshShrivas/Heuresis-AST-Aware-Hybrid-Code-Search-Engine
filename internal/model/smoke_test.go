@@ -83,3 +83,57 @@ func TestParseSearchModeValidation(t *testing.T) {
 		t.Fatal("expected error for unknown search mode 'fuzzy'")
 	}
 }
+
+func TestParseSymbolKindAndLanguageValidation(t *testing.T) {
+	validKinds := map[string]model.SymbolKind{
+		"":            "",
+		"  ":          "",
+		"FUNCTION":    model.KindFunction,
+		" method ":    model.KindMethod,
+		"class":       model.KindClass,
+		"struct":      model.KindStruct,
+		"interface":   model.KindInterface,
+		"type":        model.KindType,
+		"block":       model.KindBlock,
+	}
+	for raw, want := range validKinds {
+		got, err := model.ParseSymbolKind(raw)
+		if err != nil || got != want {
+			t.Errorf("ParseSymbolKind(%q) = (%q, %v), want (%q, nil)", raw, got, err, want)
+		}
+	}
+	for _, bad := range []string{"func", "fn", "variable", "enum"} {
+		if _, err := model.ParseSymbolKind(bad); err == nil {
+			t.Errorf("expected error for invalid symbol kind %q", bad)
+		}
+	}
+
+	validLangs := map[string]string{
+		"":           "",
+		"  ":         "",
+		"Go":         "go",
+		"golang":     "go",
+		"PY":         "python",
+		"python":     "python",
+		"ts":         "typescript",
+		"TSX":        "typescript",
+		"typescript": "typescript",
+		"js":         "javascript",
+		"jsx":        "javascript",
+		"javascript": "javascript",
+		"cpp":        "cpp",
+		"C++":        "cpp",
+		"cxx":        "cpp",
+	}
+	for raw, want := range validLangs {
+		got, err := model.ParseLanguage(raw)
+		if err != nil || got != want {
+			t.Errorf("ParseLanguage(%q) = (%q, %v), want (%q, nil)", raw, got, err, want)
+		}
+	}
+	for _, bad := range []string{"rust", "java", "c#", "ruby"} {
+		if _, err := model.ParseLanguage(bad); err == nil {
+			t.Errorf("expected error for unsupported language %q", bad)
+		}
+	}
+}

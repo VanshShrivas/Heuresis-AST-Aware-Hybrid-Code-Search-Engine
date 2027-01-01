@@ -120,11 +120,11 @@ func newSearchCmd(opts *globalOpts) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			parsedKind, err := parseSymbolKind(kind)
+			parsedKind, err := model.ParseSymbolKind(kind)
 			if err != nil {
 				return err
 			}
-			parsedLang, err := parseLanguageFilter(lang)
+			parsedLang, err := model.ParseLanguage(lang)
 			if err != nil {
 				return err
 			}
@@ -312,37 +312,4 @@ func newStatsCmd(opts *globalOpts) *cobra.Command {
 
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Output stats as JSON")
 	return cmd
-}
-
-func parseSymbolKind(raw string) (model.SymbolKind, error) {
-	cleaned := strings.ToLower(strings.TrimSpace(raw))
-	if cleaned == "" {
-		return "", nil
-	}
-	switch model.SymbolKind(cleaned) {
-	case model.KindFunction, model.KindMethod, model.KindClass, model.KindStruct, model.KindInterface, model.KindType, model.KindBlock:
-		return model.SymbolKind(cleaned), nil
-	default:
-		return "", fmt.Errorf("invalid symbol kind %q: expected function, method, class, struct, interface, type, or block", raw)
-	}
-}
-
-func parseLanguageFilter(raw string) (string, error) {
-	cleaned := strings.ToLower(strings.TrimSpace(raw))
-	switch cleaned {
-	case "":
-		return "", nil
-	case "go", "golang":
-		return "go", nil
-	case "python", "py":
-		return "python", nil
-	case "typescript", "ts", "tsx":
-		return "typescript", nil
-	case "javascript", "js", "jsx":
-		return "javascript", nil
-	case "cpp", "c++", "cxx":
-		return "cpp", nil
-	default:
-		return "", fmt.Errorf("unsupported language %q: expected go, python, typescript, javascript, or cpp", raw)
-	}
 }
