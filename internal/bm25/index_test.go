@@ -179,3 +179,31 @@ func TestBM25LengthNormalizationAndDeleteAllRecovery(t *testing.T) {
 		t.Fatalf("expected healthy recovery after full wipe, got %+v", resAfter)
 	}
 }
+
+func TestBM25QueryStopwordsAndFallback(t *testing.T) {
+	idx := bm25.NewIndex()
+	idx.Add(model.Chunk{
+		ID:         1,
+		FilePath:   "store/codec.go",
+		SymbolName: "Decode",
+		Signature:  "func Decode(r io.Reader) error",
+		Code:       "func Decode(r io.Reader) error { return verifyChecksum(r) }",
+	})
+	idx.Add(model.Chunk{
+		ID:         2,
+		FilePath:   "misc/notes.go",
+		SymbolName: "CommentOnly",
+		Code:       "func CommentOnly() { /* runs without error during startup while reading */ }",
+	})
+
+	res := idx.Search("verify checksum without error during reading", 5)
+	if len(res) == 0 || res[0].DocID != 1 {
+		t.Fatalf("expected DocID 1 above stopword-heavy DocID 2, got %+v", res)
+	}
+
+	// All-stopword query must still fall back to raw terms instead of returning empty.
+	allStop := idx.Search("without during", 5)
+	if len(allStop) == 0 || allStop[0].DocID != 2 {
+		t.Fatalf("expected fallback match on DocID 2 for all-stopword query, got %+v", allStop)
+	}
+}

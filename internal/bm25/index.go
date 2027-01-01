@@ -149,14 +149,22 @@ func (idx *Index) Search(query string, topK int) []ScoredDoc {
 		return nil
 	}
 
-	// Deduplicate query terms so repeated words don't double-scan the same posting list.
+	// Deduplicate query terms and strip conversational stopwords if non-stopwords remain.
 	seen := make(map[string]struct{}, len(rawTerms))
 	terms := make([]string, 0, len(rawTerms))
+	filtered := make([]string, 0, len(rawTerms))
 	for _, t := range rawTerms {
-		if _, ok := seen[t]; !ok {
-			seen[t] = struct{}{}
-			terms = append(terms, t)
+		if _, ok := seen[t]; ok {
+			continue
 		}
+		seen[t] = struct{}{}
+		terms = append(terms, t)
+		if _, stop := queryStopwords[t]; !stop {
+			filtered = append(filtered, t)
+		}
+	}
+	if len(filtered) > 0 {
+		terms = filtered
 	}
 
 	avgDL := idx.totalLen / float64(idx.activeDocs)
@@ -304,4 +312,22 @@ func LoadSnapshot(s Snapshot) *Index {
 	idx.totalLen = s.TotalLen
 	idx.activeDocs = s.ActiveDocs
 	return idx
+}
+
+var queryStopwords = map[string]struct{}{
+	"the": {}, "and": {}, "for": {}, "with": {}, "from": {}, "into": {},
+	"that": {}, "this": {}, "these": {}, "those": {}, "when": {}, "where": {},
+	"what": {}, "which": {}, "how": {}, "why": {}, "who": {}, "does": {},
+	"are": {}, "was": {}, "were": {}, "been": {}, "being": {}, "have": {},
+	"has": {}, "had": {}, "not": {}, "but": {}, "or": {}, "to": {}, "in": {},
+	"of": {}, "on": {}, "at": {}, "by": {}, "as": {}, "is": {}, "it": {},
+	"its": {}, "an": {}, "be": {}, "do": {}, "so": {}, "if": {}, "no": {},
+	"up": {}, "out": {}, "off": {}, "we": {}, "our": {}, "us": {}, "can": {},
+	"will": {}, "would": {}, "should": {}, "could": {}, "without": {},
+	"during": {}, "above": {}, "below": {}, "before": {}, "after": {},
+	"while": {}, "until": {}, "about": {}, "between": {}, "through": {},
+	"against": {}, "around": {}, "under": {}, "over": {}, "only": {},
+	"just": {}, "also": {}, "very": {}, "too": {}, "many": {}, "more": {},
+	"most": {}, "some": {}, "any": {}, "all": {}, "each": {}, "such": {},
+	"than": {}, "then": {}, "them": {}, "they": {}, "their": {}, "there": {},
 }
