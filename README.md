@@ -13,7 +13,7 @@
 **A local-first, AST-aware hybrid code search engine written from scratch in Go.**
 
 [![CI](https://github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/actions/workflows/ci.yml/badge.svg)](https://github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/actions/workflows/ci.yml)
-[![Go](https://img.shields.io/badge/Go-1.23+-00ADD8?logo=go&logoColor=white)](https://go.dev)
+[![Go](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go&logoColor=white)](https://go.dev)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 Heuresis parses your codebase into syntactic AST units (functions, methods, structs, classes, interfaces, types) using **Tree-sitter**, indexes them in **both** a scratch-built code-aware **Okapi BM25** inverted index and a scratch-built multi-layer **HNSW** vector graph, fuses rankings via **Reciprocal Rank Fusion (RRF)**, and persists the entire dual index into a single crash-safe binary file (`.heuresis/index.bin`).
@@ -54,7 +54,7 @@ flowchart LR
 ### Under the Hood
 - **AST Chunker (`internal/ast`):** Bounded `runtime.NumCPU()` worker pool with isolated per-worker Tree-sitter parsers; respects nested `.gitignore` rules (including `!` negations and `**`), skips binaries (512-byte null-byte sniff) and files >1 MiB, captures leading docstrings, and splits oversized >500-line symbols with 20-line overlap.
 - **Code-Aware BM25 (`internal/bm25`):** Single-pass rune tokenizer splitting `camelCase`, `PascalCase`, acronyms (`HTTPServer`), `snake_case`, and digit boundaries while retaining full exact identifiers; Okapi BM25 (`k1 = 1.5`, `b = 0.75`) with field boosts (`3x` symbol name, `2x` signature/path, `1x` body).
-- **Scratch-Built HNSW (`internal/hnsw`):** Multi-layer navigable small-world graph with 4-way loop-unrolled dot-product distance on L2-normalized vectors, Malkov & Yashunin Algorithm 4 heuristic neighbor pruning, and 64-bit packed bitset tombstones.
+- **Scratch-Built HNSW (`internal/hnsw`):** Multi-layer navigable small-world graph with 8-way loop-unrolled dot-product distance on L2-normalized vectors, typed binary heaps, pooled search scratch buffers, Malkov & Yashunin Algorithm 4 heuristic neighbor pruning, and 64-bit packed bitset tombstones.
 - **Concurrency & Compaction (`internal/search`):** Fine-grained `sync.RWMutex` — AST parsing and Ollama HTTP embedding execute completely outside the lock; write locks are held only for microseconds to swap pointers, tombstone stale chunks, auto-compact when tombstones exceed 20%, and invalidate the dual LRU caches.
 - **Crash-Safe Storage (`internal/store`):** Custom little-endian `HEUR` v1 binary codec with decode bounds checking, streaming IEEE CRC32 trailer, `fsync`, and Windows-safe atomic temp-file rename.
 
@@ -70,7 +70,7 @@ flowchart LR
 ## Installation
 
 ### Prerequisites
-- **Go 1.23+** with **CGO enabled** (`CGO_ENABLED=1`) and a C compiler (`gcc` / MinGW-w64 on Windows, Xcode Command Line Tools on macOS, `build-essential` on Linux — required by Tree-sitter C bindings).
+- **Go 1.26+** with **CGO enabled** (`CGO_ENABLED=1`) and a C compiler (`gcc` / MinGW-w64 on Windows, Xcode Command Line Tools on macOS, `build-essential` on Linux — required by Tree-sitter C bindings).
 - Make sure Go's binary folder (`$(go env GOPATH)/bin`, or `%USERPROFILE%\go\bin` on Windows) is in your system `PATH`.
 - **Ollama** *(optional)* — only needed for hybrid/semantic vector search. Without Ollama, Heuresis works out of the box in fast AST-aware lexical (BM25) mode.
 
@@ -177,6 +177,22 @@ go test -bench=. -benchmem -run=^$ ./internal/...
 
 ---
 
+## Benchmarks
+
+Verified against live Ollama (`qwen3-embedding:0.6b`, 1024-dim) and Go microbenchmarks — see **[BENCHMARKS.md](BENCHMARKS.md)** for full tables, methodology, and optimization history.
+
+| Metric | Result |
+|---|---:|
+| `heuresis-self` AST Hybrid (`Recall@5` / `MRR@10` / `nDCG@10`) | **1.000** / **1.000** / **0.977** *(vs `0.792` / `0.663` / `0.697` naive 40-line BM25)* |
+| `polyglot-5lang` AST Hybrid (`Recall@10` / `MRR@10` / `nDCG@10`) | **1.000** / **1.000** / **0.961** *(vs `0.611` / `0.778` / `0.720` naive 40-line BM25)* |
+| Real 1024d HNSW Recall@10 vs brute-force (`efSearch=64`) | **1.0000** |
+| HNSW Search (`2k × 128d`, `efSearch=64`) | **70.5 µs/op**, **650 B/op**, **4 allocs/op** |
+| In-RAM Hybrid Search (uncached / LRU-cached) | **54.0 µs/op** / **1.09 µs/op** |
+| Binary Snapshot Load (streaming CRC32 + full decode) | **136.8 MB/s** (`0.72 ms`) |
+| Cold Index / Warm SHA-256 Reindex (455 chunks, live Ollama) | **11.8 s** / **257 ms** |
+
+---
+
 ## CLI Reference
 
 | Command | Description | Flags |
@@ -211,7 +227,7 @@ go test -bench=. -benchmem -run=^$ ./internal/...
 │   ├── ast/               # .gitignore-aware walker + bounded Tree-sitter AST chunker pool
 │   ├── bm25/              # Code-aware camelCase/snake_case tokenizer + Okapi BM25 inverted index
 │   ├── embed/             # Embedder interface, batched Ollama client + deterministic test mock
-│   ├── hnsw/              # Scratch-built multi-layer HNSW graph, 4-way unrolled dot product, bitset
+│   ├── hnsw/              # Scratch-built multi-layer HNSW graph, 8-way unrolled dot product, typed heaps, bitset
 │   ├── cache/             # Generic thread-safe LRU cache with atomic hit/miss counters
 │   ├── search/            # sync.RWMutex hybrid engine, RRF fusion, metadata filters, outlines, compaction
 │   ├── store/             # Custom little-endian binary codec (HEUR v1), CRC32 & atomic Windows-safe save
