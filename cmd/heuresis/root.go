@@ -48,6 +48,7 @@ func newRootCmd() *cobra.Command {
 		newWatchCmd(&opts),
 		newStatsCmd(&opts),
 		newServeMCPCmd(&opts),
+		newBenchCmd(&opts),
 	)
 
 	return root

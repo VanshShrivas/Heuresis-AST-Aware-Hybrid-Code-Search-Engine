@@ -18,6 +18,7 @@ import (
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/embed"
+	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/eval"
 	heuresismcp "github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/mcp"
 	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/model"
 	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/store"
@@ -498,5 +499,50 @@ func TestCLIServeMCPEndToEndStdoutPurityAndLiveWatch(t *testing.T) {
 	}
 	if !strings.Contains(stderrBuf.String(), "warning: existing index could not be loaded") {
 		t.Fatalf("expected corrupt index warning on stderr, got:\n%s", stderrBuf.String())
+	}
+}
+
+func TestCLIBenchMockJSONAndMarkdownReport(t *testing.T) {
+	reportFile := filepath.Join(t.TempDir(), "BENCHMARKS.md")
+
+	out, err := execCLI(t, context.Background(), "",
+		"--no-color",
+		"bench",
+		"--mock",
+		"--vectors", "300",
+		"--dim", "32",
+		"--queries", "15",
+		"--report", reportFile,
+		"--json",
+	)
+	if err != nil {
+		t.Fatalf("bench failed: %v\noutput: %s", err, out)
+	}
+
+	var suite eval.SuiteReport
+	if err := json.Unmarshal([]byte(out), &suite); err != nil {
+		t.Fatalf("unmarshal bench json: %v\nraw: %s", err, out)
+	}
+	if len(suite.RetrievalRuns) != 1 || suite.HNSWProfile == nil {
+		t.Fatalf("unexpected bench suite: %+v", suite)
+	}
+	if suite.HNSWProfile.NumVectors != 300 || len(suite.HNSWProfile.Points) == 0 {
+		t.Fatalf("unexpected HNSW profile: %+v", suite.HNSWProfile)
+	}
+
+	mdBytes, err := os.ReadFile(reportFile)
+	if err != nil {
+		t.Fatalf("read report file: %v", err)
+	}
+	if !strings.Contains(string(mdBytes), "## Retrieval Evaluation: `polyglot-5lang`") {
+		t.Fatalf("missing retrieval section in markdown report:\n%s", string(mdBytes))
+	}
+
+	// Invalid numeric flags and --self on non-Heuresis directory must error cleanly.
+	if _, err := execCLI(t, context.Background(), "", "--no-color", "bench", "--mock", "--vectors", "0"); err == nil {
+		t.Fatal("expected error for --vectors 0")
+	}
+	if _, err := execCLI(t, context.Background(), "", "--no-color", "bench", "--mock", "--skip-hnsw", "--self", t.TempDir()); err == nil {
+		t.Fatal("expected error for --self on non-Heuresis directory")
 	}
 }
