@@ -5,15 +5,20 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
+
 	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/embed"
+	heuresismcp "github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/mcp"
 	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/model"
 	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/store"
 )
@@ -379,5 +384,119 @@ func TestCLIIndexSkipsNoOpRewriteAndWarnsOnCorruptIndex(t *testing.T) {
 	}
 	if !strings.Contains(out, "could not be loaded") {
 		t.Fatalf("expected corruption warning in output, got:\n%s", out)
+	}
+}
+
+func TestCLIServeMCPEndToEndStdoutPurityAndLiveWatch(t *testing.T) {
+	srv := startFakeOllama(t)
+	repo := t.TempDir()
+	subDir := filepath.Join(repo, "pkg")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	targetFile := filepath.Join(subDir, "engine.go")
+	if err := os.WriteFile(targetFile, []byte("package pkg\nfunc StartScheduler() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-index with corrupt bytes first to verify stderr warning does not corrupt MCP stdout.
+	idxPath := store.IndexPath(repo)
+	if err := os.MkdirAll(filepath.Dir(idxPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(idxPath, []byte("corrupt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	c2sR, c2sW := io.Pipe()
+	s2cR, s2cW := io.Pipe()
+	var stderrBuf bytes.Buffer
+
+	cmd := newRootCmd()
+	cmd.SetIn(c2sR)
+	cmd.SetOut(s2cW)
+	cmd.SetErr(&stderrBuf)
+	cmd.SetArgs([]string{
+		"--no-color", "--ollama-url", srv.URL,
+		"serve-mcp", subDir,
+		"--debounce", "50ms",
+		"--verbose",
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var wg sync.WaitGroup
+	var cmdErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer s2cW.Close()
+		cmdErr = cmd.ExecuteContext(ctx)
+	}()
+
+	client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "cli-mcp-test", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, &sdkmcp.IOTransport{Reader: s2cR, Writer: c2sW}, nil)
+	if err != nil {
+		cancel()
+		_ = c2sW.Close()
+		wg.Wait()
+		t.Fatalf("MCP Connect over CLI pipes failed: %v\nstderr: %s", err, stderrBuf.String())
+	}
+
+	// Verify search_code works after background rebuild from corrupt index.
+	res, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
+		Name:      "search_code",
+		Arguments: map[string]any{"query": "StartScheduler"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("search_code failed: err=%v res=%+v", err, res)
+	}
+	raw, _ := json.Marshal(res.StructuredContent)
+	var searchOut heuresismcp.SearchCodeOutput
+	if err := json.Unmarshal(raw, &searchOut); err != nil {
+		t.Fatalf("unmarshal search output: %v", err)
+	}
+	if searchOut.Total == 0 || searchOut.Results[0].SymbolName != "StartScheduler" {
+		t.Fatalf("unexpected initial search_code output: %+v", searchOut)
+	}
+
+	// Edit file while serve-mcp is active and verify live watcher patches it.
+	time.Sleep(100 * time.Millisecond)
+	if err := os.WriteFile(targetFile, []byte("package pkg\nfunc LiveReloadedScheduler() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	foundLive := false
+	for time.Now().Before(deadline) {
+		liveRes, callErr := session.CallTool(ctx, &sdkmcp.CallToolParams{
+			Name:      "search_code",
+			Arguments: map[string]any{"query": "LiveReloadedScheduler", "mode": "lexical"},
+		})
+		if callErr == nil && !liveRes.IsError {
+			b, _ := json.Marshal(liveRes.StructuredContent)
+			var out heuresismcp.SearchCodeOutput
+			if json.Unmarshal(b, &out) == nil && out.Total > 0 && out.Results[0].SymbolName == "LiveReloadedScheduler" {
+				foundLive = true
+				break
+			}
+		}
+		time.Sleep(60 * time.Millisecond)
+	}
+	if !foundLive {
+		t.Fatalf("live watcher under serve-mcp did not pick up edit\nstderr:\n%s", stderrBuf.String())
+	}
+
+	_ = session.Close()
+	_ = c2sW.Close()
+	cancel()
+	wg.Wait()
+
+	if cmdErr != nil {
+		t.Fatalf("serve-mcp returned error on clean shutdown: %v", cmdErr)
+	}
+	if !strings.Contains(stderrBuf.String(), "warning: existing index could not be loaded") {
+		t.Fatalf("expected corrupt index warning on stderr, got:\n%s", stderrBuf.String())
 	}
 }
