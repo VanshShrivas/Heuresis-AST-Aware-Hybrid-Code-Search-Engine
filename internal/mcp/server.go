@@ -82,6 +82,7 @@ func New(engine *search.Engine, opts Options) (*Server, error) {
 			Instructions: "Heuresis provides local AST-aware hybrid code search (BM25 + HNSW + RRF) and structural symbol lookup for this repository.",
 		},
 	)
+	s.registerTools()
 	return s, nil
 }
 
