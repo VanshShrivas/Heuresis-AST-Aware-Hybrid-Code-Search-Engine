@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -88,6 +87,16 @@ type SymbolContext struct {
 	Chunk          model.Chunk  `json:"chunk"`
 	ParentChunk    *model.Chunk `json:"parent_chunk,omitempty"`
 	SiblingSymbols []string     `json:"sibling_symbols,omitempty"`
+}
+
+// FileSymbol summarizes a single AST declaration in a file outline.
+type FileSymbol struct {
+	SymbolName   string           `json:"symbol_name"`
+	SymbolKind   model.SymbolKind `json:"symbol_kind"`
+	Signature    string           `json:"signature,omitempty"`
+	ParentSymbol string           `json:"parent_symbol,omitempty"`
+	StartLine    int              `json:"start_line"`
+	EndLine      int              `json:"end_line"`
 }
 
 // Engine coordinates AST chunking, SHA-256 diffing, BM25, HNSW, RRF fusion, and LRU caching
@@ -251,7 +260,7 @@ func (e *Engine) Search(
 // enclosing parent class/struct and sibling symbol names in the same file.
 func (e *Engine) GetSymbolContext(symbolName, filePath string) (SymbolContext, bool) {
 	symbolName = strings.TrimSpace(symbolName)
-	filePath = filepath.ToSlash(strings.TrimSpace(filePath))
+	filePath = normalizeQueryPath(filePath)
 	if symbolName == "" {
 		return SymbolContext{}, false
 	}
@@ -317,6 +326,74 @@ func (e *Engine) GetSymbolContext(symbolName, filePath string) (SymbolContext, b
 		sort.Strings(sc.SiblingSymbols)
 	}
 	return sc, true
+}
+
+// ListFileSymbols returns active AST declarations for an indexed file sorted top-to-bottom.
+func (e *Engine) ListFileSymbols(filePath string) (string, []FileSymbol, error) {
+	target := normalizeQueryPath(filePath)
+	if target == "" {
+		return "", nil, errors.New("file path is required")
+	}
+
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	resolved := ""
+	if _, ok := e.fileChunks[target]; ok {
+		resolved = target
+	} else {
+		var matches []string
+		suffix := "/" + target
+		for rel := range e.fileChunks {
+			if strings.HasSuffix(rel, suffix) {
+				matches = append(matches, rel)
+			}
+		}
+		sort.Strings(matches)
+		switch len(matches) {
+		case 0:
+			return "", nil, fmt.Errorf("file %q not found in index", filePath)
+		case 1:
+			resolved = matches[0]
+		default:
+			return "", nil, fmt.Errorf("file path %q is ambiguous; matches: %s", filePath, strings.Join(matches, ", "))
+		}
+	}
+
+	ids := e.fileChunks[resolved]
+	symbols := make([]FileSymbol, 0, len(ids))
+	for _, id := range ids {
+		ch, ok := e.chunks[id]
+		if !ok || ch.Deleted {
+			continue
+		}
+		symbols = append(symbols, FileSymbol{
+			SymbolName:   ch.SymbolName,
+			SymbolKind:   ch.SymbolKind,
+			Signature:    ch.Signature,
+			ParentSymbol: ch.ParentSymbol,
+			StartLine:    ch.StartLine,
+			EndLine:      ch.EndLine,
+		})
+	}
+	sort.Slice(symbols, func(i, j int) bool {
+		if symbols[i].StartLine != symbols[j].StartLine {
+			return symbols[i].StartLine < symbols[j].StartLine
+		}
+		if symbols[i].EndLine != symbols[j].EndLine {
+			return symbols[i].EndLine < symbols[j].EndLine
+		}
+		return symbols[i].SymbolName < symbols[j].SymbolName
+	})
+	return resolved, symbols, nil
+}
+
+func normalizeQueryPath(raw string) string {
+	p := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	for strings.HasPrefix(p, "./") {
+		p = strings.TrimPrefix(p, "./")
+	}
+	return strings.TrimSuffix(p, "/")
 }
 
 func buildResultCacheKey(query string, topK int, mode model.SearchMode, f model.SearchFilter) string {

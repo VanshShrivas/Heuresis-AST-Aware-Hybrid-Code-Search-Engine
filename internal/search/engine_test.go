@@ -381,6 +381,87 @@ func TestNoOpReindexPreservesCacheAndModelMismatchDegrades(t *testing.T) {
 	}
 }
 
+func TestListFileSymbolsResolutionSortingAndUpdates(t *testing.T) {
+	tmp := t.TempDir()
+	writeRepoFile(t, tmp, "pkg/a/util.go", `package a
+
+type Worker struct{}
+
+func (w *Worker) Run() {}
+
+func HelperA() {}
+`)
+	writeRepoFile(t, tmp, "pkg/b/util.go", `package b
+
+func HelperB() {}
+`)
+	svcPath := writeRepoFile(t, tmp, "internal/service/handler.py", `class RequestHandler:
+    def parse(self):
+        return 1
+
+    def respond(self):
+        return 2
+
+def top_entry():
+    return RequestHandler()
+`)
+
+	eng := search.NewEngine(embed.NewMockEmbedder(32), search.EngineConfig{WorkspacePath: tmp})
+	ctx := context.Background()
+	if _, err := eng.IndexWorkspace(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Exact, ./ prefixed, and Windows-style backslash paths all resolve cleanly.
+	for _, queryPath := range []string{"internal/service/handler.py", "./internal/service/handler.py", `internal\service\handler.py`, "handler.py"} {
+		resolved, syms, err := eng.ListFileSymbols(queryPath)
+		if err != nil {
+			t.Fatalf("ListFileSymbols(%q) error: %v", queryPath, err)
+		}
+		if resolved != "internal/service/handler.py" {
+			t.Fatalf("resolved = %q, want internal/service/handler.py", resolved)
+		}
+		wantOrder := []string{"RequestHandler", "parse", "respond", "top_entry"}
+		if len(syms) != len(wantOrder) {
+			t.Fatalf("got %d symbols, want %d: %+v", len(syms), len(wantOrder), syms)
+		}
+		for i, want := range wantOrder {
+			if syms[i].SymbolName != want {
+				t.Fatalf("syms[%d] = %q, want %q", i, syms[i].SymbolName, want)
+			}
+		}
+		if syms[1].ParentSymbol != "RequestHandler" || syms[1].SymbolKind != model.KindMethod {
+			t.Fatalf("unexpected method metadata: %+v", syms[1])
+		}
+	}
+
+	// Ambiguous basename returns an error listing both candidates deterministically.
+	if _, _, err := eng.ListFileSymbols("util.go"); err == nil {
+		t.Fatal("expected ambiguity error for util.go")
+	}
+	if _, _, err := eng.ListFileSymbols(""); err == nil {
+		t.Fatal("expected error for empty file path")
+	}
+	if _, _, err := eng.ListFileSymbols("missing.go"); err == nil {
+		t.Fatal("expected error for missing file")
+	}
+
+	// PatchFile updates outline and removes deleted symbols; DeleteFile removes the file cleanly.
+	writeRepoFile(t, tmp, "internal/service/handler.py", "def only_remaining():\n    return 9\n")
+	if _, err := eng.PatchFile(ctx, svcPath, "internal/service/handler.py"); err != nil {
+		t.Fatal(err)
+	}
+	_, syms, err := eng.ListFileSymbols("handler.py")
+	if err != nil || len(syms) != 1 || syms[0].SymbolName != "only_remaining" {
+		t.Fatalf("unexpected symbols after patch: syms=%+v err=%v", syms, err)
+	}
+
+	eng.DeleteFile("internal/service/handler.py")
+	if _, _, err := eng.ListFileSymbols("handler.py"); err == nil {
+		t.Fatal("expected not-found error after DeleteFile")
+	}
+}
+
 func writeRepoFile(t *testing.T, root, rel, content string) string {
 	t.Helper()
 	full := filepath.Join(root, filepath.FromSlash(rel))
