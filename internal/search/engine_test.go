@@ -462,6 +462,48 @@ def top_entry():
 	}
 }
 
+func TestSearchDownweightsTestFilesUnlessExplicitlyQueried(t *testing.T) {
+	tmp := t.TempDir()
+	writeRepoFile(t, tmp, "auth/token.go", `package auth
+
+// VerifyToken validates signed bearer tokens.
+func VerifyToken(token string) bool {
+	return len(token) > 0
+}
+`)
+	writeRepoFile(t, tmp, "auth/token_test.go", `package auth
+
+// TestVerifyTokenValidatesSignedBearerTokens verifies signed bearer tokens in tests.
+func TestVerifyTokenValidatesSignedBearerTokens() {
+	_ = VerifyToken("signed bearer token")
+}
+`)
+
+	eng := search.NewEngine(embed.NewMockEmbedder(64), search.EngineConfig{WorkspacePath: tmp})
+	ctx := context.Background()
+	if _, err := eng.IndexWorkspace(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Normal conceptual query should rank production implementation above *_test.go.
+	res, _, err := eng.Search(ctx, "validate signed bearer tokens", 5, model.ModeHybrid, model.SearchFilter{})
+	if err != nil || len(res) < 2 {
+		t.Fatalf("expected >=2 results, got len=%d err=%v", len(res), err)
+	}
+	if res[0].Chunk.FilePath != "auth/token.go" {
+		t.Fatalf("expected production file auth/token.go at #1, got %s (%s)", res[0].Chunk.FilePath, res[0].Chunk.SymbolName)
+	}
+
+	// Explicit test query disables the penalty so test function ranks #1.
+	testRes, _, err := eng.Search(ctx, "TestVerifyTokenValidatesSignedBearerTokens", 5, model.ModeHybrid, model.SearchFilter{})
+	if err != nil || len(testRes) == 0 {
+		t.Fatalf("expected test results, got len=%d err=%v", len(testRes), err)
+	}
+	if testRes[0].Chunk.FilePath != "auth/token_test.go" {
+		t.Fatalf("expected auth/token_test.go at #1 when querying test symbol, got %s", testRes[0].Chunk.FilePath)
+	}
+}
+
 func writeRepoFile(t *testing.T, root, rel, content string) string {
 	t.Helper()
 	full := filepath.Join(root, filepath.FromSlash(rel))

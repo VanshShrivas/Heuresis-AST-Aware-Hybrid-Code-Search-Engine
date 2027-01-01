@@ -245,7 +245,13 @@ func (e *Engine) Search(
 		ch, ok := e.chunks[id]
 		return ch, ok
 	}
-	results := FuseRRF(bm25Hits, vecHits, lookup, filter, topK, e.cfg.RRF)
+	rrfCfg := e.cfg.RRF
+	if queryTargetsTests(query, filter) {
+		rrfCfg.TestFilePenalty = 1.0
+	} else if rrfCfg.TestFilePenalty <= 0 {
+		rrfCfg.TestFilePenalty = DefaultTestFilePenalty
+	}
+	results := FuseRRF(bm25Hits, vecHits, lookup, filter, topK, rrfCfg)
 	e.mu.RUnlock()
 
 	if len(results) > 0 {

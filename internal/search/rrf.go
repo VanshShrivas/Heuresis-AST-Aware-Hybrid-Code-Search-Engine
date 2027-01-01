@@ -12,16 +12,18 @@ import (
 )
 
 const (
-	DefaultRRFK         = 60.0
-	DefaultBM25Weight   = 1.0
-	DefaultVectorWeight = 1.0
+	DefaultRRFK            = 60.0
+	DefaultBM25Weight      = 1.0
+	DefaultVectorWeight    = 1.0
+	DefaultTestFilePenalty = 0.65
 )
 
-// RRFConfig controls Reciprocal Rank Fusion smoothing and per-retriever weights.
+// RRFConfig controls Reciprocal Rank Fusion smoothing, retriever weights, and test-file down-weighting.
 type RRFConfig struct {
-	K            float64
-	BM25Weight   float64
-	VectorWeight float64
+	K               float64
+	BM25Weight      float64
+	VectorWeight    float64
+	TestFilePenalty float64
 }
 
 func (c RRFConfig) normalized() RRFConfig {
@@ -95,12 +97,17 @@ func FuseRRF(
 	}
 
 	results := make([]model.SearchResult, 0, len(merged))
+	applyPenalty := cfg.TestFilePenalty > 0 && cfg.TestFilePenalty < 1.0
 	for _, a := range merged {
+		score := a.rrfScore
+		if applyPenalty && isTestFile(a.chunk.FilePath) {
+			score *= cfg.TestFilePenalty
+		}
 		results = append(results, model.SearchResult{
 			Chunk:       a.chunk,
 			BM25Score:   a.bm25Score,
 			VectorScore: a.vecScore,
-			RRFScore:    a.rrfScore,
+			RRFScore:    score,
 		})
 	}
 
@@ -120,6 +127,42 @@ func FuseRRF(
 // HasFilter reports whether any metadata filter field is set.
 func HasFilter(f model.SearchFilter) bool {
 	return f.Language != "" || f.PathPrefix != "" || f.FileGlob != "" || f.SymbolKind != ""
+}
+
+func isTestFile(relPath string) bool {
+	base := strings.ToLower(path.Base(filepath.ToSlash(relPath)))
+	switch {
+	case strings.HasSuffix(base, "_test.go"):
+		return true
+	case strings.HasSuffix(base, "_test.py"), strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py"):
+		return true
+	case strings.HasSuffix(base, ".test.ts"), strings.HasSuffix(base, ".spec.ts"),
+		strings.HasSuffix(base, ".test.tsx"), strings.HasSuffix(base, ".spec.tsx"),
+		strings.HasSuffix(base, ".test.js"), strings.HasSuffix(base, ".spec.js"),
+		strings.HasSuffix(base, ".test.jsx"), strings.HasSuffix(base, ".spec.jsx"):
+		return true
+	case strings.HasSuffix(base, "_test.cpp"), strings.HasSuffix(base, "_test.cc"),
+		strings.HasSuffix(base, "_test.cxx"), strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".cpp"):
+		return true
+	default:
+		return false
+	}
+}
+
+func queryTargetsTests(query string, f model.SearchFilter) bool {
+	globLower := strings.ToLower(f.FileGlob)
+	prefixLower := strings.ToLower(f.PathPrefix)
+	if strings.Contains(globLower, "test") || strings.Contains(globLower, "spec") ||
+		strings.Contains(prefixLower, "test") || strings.Contains(prefixLower, "spec") {
+		return true
+	}
+	for _, tok := range bm25.Tokenize(query) {
+		switch tok {
+		case "test", "tests", "spec", "specs", "mock", "bench", "benchmark":
+			return true
+		}
+	}
+	return false
 }
 
 // MatchesFilter returns true when ch satisfies every non-empty constraint in f.
