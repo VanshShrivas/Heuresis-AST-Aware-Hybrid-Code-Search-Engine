@@ -5,10 +5,21 @@ import (
 	"math"
 	"math/rand"
 	"sort"
+	"sync"
 
 	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/embed"
 	"github.com/VanshShrivas/Heuresis-AST-Aware-Hybrid-Code-Search-Engine/internal/model"
 )
+
+type searchScratch struct {
+	visited bitset
+	cands   minHeap
+	results maxHeap
+}
+
+var searchScratchPool = sync.Pool{
+	New: func() any { return &searchScratch{} },
+}
 
 const (
 	DefaultM              = 16
@@ -331,20 +342,22 @@ func (g *Graph) greedyClosest(target []float32, startIdx uint32, layer int) uint
 
 // searchLayer runs HNSW Algorithm 2 (beam search of width ef) on a single layer.
 func (g *Graph) searchLayer(target []float32, entryIdx uint32, ef int, layer int) []distItem {
-	visited := newBitset(len(g.nodes))
-	visited.set(entryIdx)
+	sc := searchScratchPool.Get().(*searchScratch)
+	sc.visited.reset(len(g.nodes))
+	sc.cands = sc.cands[:0]
+	sc.results = sc.results[:0]
+	defer searchScratchPool.Put(sc)
+
+	sc.visited.set(entryIdx)
 
 	entryDist := CosineDistance(target, g.nodes[entryIdx].vec)
-	cands := make(minHeap, 0, ef*2)
-	results := make(maxHeap, 0, ef+1)
+	sc.cands.pushItem(distItem{nodeIdx: entryIdx, dist: entryDist})
+	sc.results.pushItem(distItem{nodeIdx: entryIdx, dist: entryDist})
 
-	cands.pushItem(distItem{nodeIdx: entryIdx, dist: entryDist})
-	results.pushItem(distItem{nodeIdx: entryIdx, dist: entryDist})
-
-	for len(cands) > 0 {
-		closest := cands.popItem()
-		farthestResult := results.peek()
-		if closest.dist > farthestResult.dist && len(results) >= ef {
+	for len(sc.cands) > 0 {
+		closest := sc.cands.popItem()
+		farthestResult := sc.results.peek()
+		if closest.dist > farthestResult.dist && len(sc.results) >= ef {
 			break
 		}
 
@@ -354,25 +367,25 @@ func (g *Graph) searchLayer(target []float32, entryIdx uint32, ef int, layer int
 		}
 
 		for _, nb := range nd.friends[layer] {
-			if visited.test(nb) {
+			if sc.visited.test(nb) {
 				continue
 			}
-			visited.set(nb)
+			sc.visited.set(nb)
 
 			d := CosineDistance(target, g.nodes[nb].vec)
-			if len(results) < ef || d < results.peek().dist {
+			if len(sc.results) < ef || d < sc.results.peek().dist {
 				item := distItem{nodeIdx: nb, dist: d}
-				cands.pushItem(item)
-				results.pushItem(item)
-				if len(results) > ef {
-					_ = results.popItem()
+				sc.cands.pushItem(item)
+				sc.results.pushItem(item)
+				if len(sc.results) > ef {
+					_ = sc.results.popItem()
 				}
 			}
 		}
 	}
 
-	out := make([]distItem, len(results))
-	copy(out, results)
+	out := make([]distItem, len(sc.results))
+	copy(out, sc.results)
 	return out
 }
 

@@ -14,6 +14,19 @@ func newBitset(numBits int) bitset {
 	return bitset{words: make([]uint64, (numBits+63)>>6)}
 }
 
+func (b *bitset) reset(numBits int) {
+	need := (numBits + 63) >> 6
+	if need <= 0 {
+		return
+	}
+	if cap(b.words) < need {
+		b.words = make([]uint64, need)
+		return
+	}
+	b.words = b.words[:need]
+	clear(b.words)
+}
+
 func (b *bitset) ensureBit(idx uint32) {
 	wordIdx := int(idx >> 6)
 	if wordIdx >= len(b.words) {
