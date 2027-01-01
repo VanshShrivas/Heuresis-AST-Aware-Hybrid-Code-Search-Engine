@@ -146,6 +146,35 @@ heuresis stats
 heuresis stats --json
 ```
 
+### 6. Connect AI coding agents via MCP
+```bash
+heuresis serve-mcp /path/to/your/repo
+```
+Add Heuresis to your MCP client config (`Antigravity`, `Claude Code`, `Cursor`):
+```json
+{
+  "mcpServers": {
+    "heuresis": {
+      "command": "heuresis",
+      "args": ["serve-mcp", "/path/to/your/repo"]
+    }
+  }
+}
+```
+Exposes `search_code`, `get_symbol_context`, `list_file_symbols`, `index_status`, and `reindex` over native `stdio` using the official Go MCP SDK with live background watching. See [docs/MCP_IMPLEMENTATION.md](docs/MCP_IMPLEMENTATION.md) for architecture details.
+
+### 7. Run retrieval evaluations & benchmarks
+```bash
+# Polyglot + self-repo ablations and HNSW scaling/memory profile
+heuresis bench --self --report BENCHMARKS.md
+
+# Deterministic offline CI run (no Ollama required)
+heuresis bench --mock --self
+
+# Go micro/macro benchmarks across core packages
+go test -bench=. -benchmem -run=^$ ./internal/...
+```
+
 ---
 
 ## CLI Reference
@@ -157,6 +186,8 @@ heuresis stats --json
 | `heuresis search <query>` | Hybrid, lexical, or semantic code search | `-m, --mode` *(default `hybrid`)*, `-k, --top` *(default `5`)*, `--lang`, `--kind`, `--prefix`, `--glob`, `-p, --path` *(default `.`)*, `--lines` *(default `12`)*, `--json` |
 | `heuresis watch [path]` | Live debounced incremental file watcher (default `.`) | `--debounce` *(default `300ms`)* |
 | `heuresis stats [path]` | Display files, chunks, tombstones, vectors, mode, disk size | `--json` |
+| `heuresis serve-mcp [path]` | Run native `stdio` MCP server with live background watcher | `--no-watch`, `--debounce`, `--verbose` |
+| `heuresis bench [path]` | Run retrieval ablations (Recall@K, MRR@10, nDCG@10) and HNSW profile | `--mock`, `--self`, `--skip-hnsw`, `--vectors`, `--dim`, `--queries`, `--report`, `--json` |
 
 **Global flags:**
 - `--model <name>` — Ollama embedding model (default `qwen3-embedding:0.6b`, or `HEURESIS_EMBED_MODEL`)
@@ -173,17 +204,20 @@ heuresis stats --json
 ## Project Layout
 
 ```text
-├── cmd/heuresis/          # Cobra CLI (setup, index, search, watch, stats) + live terminal renderer
+├── cmd/heuresis/          # Cobra CLI (setup, index, search, watch, stats, serve-mcp, bench) + terminal renderer
+├── docs/                  # Architecture & MCP implementation guide
 ├── internal/
-│   ├── model/             # Core Chunk, SearchFilter, SearchResult, IndexStats & SHA-256 hashing
+│   ├── model/             # Core Chunk, SearchFilter, SearchResult, IndexStats, filter parsers & SHA-256 hashing
 │   ├── ast/               # .gitignore-aware walker + bounded Tree-sitter AST chunker pool
 │   ├── bm25/              # Code-aware camelCase/snake_case tokenizer + Okapi BM25 inverted index
 │   ├── embed/             # Embedder interface, batched Ollama client + deterministic test mock
 │   ├── hnsw/              # Scratch-built multi-layer HNSW graph, 4-way unrolled dot product, bitset
 │   ├── cache/             # Generic thread-safe LRU cache with atomic hit/miss counters
-│   ├── search/            # sync.RWMutex hybrid engine, RRF fusion, metadata filters, compaction
+│   ├── search/            # sync.RWMutex hybrid engine, RRF fusion, metadata filters, outlines, compaction
 │   ├── store/             # Custom little-endian binary codec (HEUR v1), CRC32 & atomic Windows-safe save
-│   └── watcher/           # Recursive fsnotify watcher + 300ms per-file channel debouncer
+│   ├── watcher/           # Recursive fsnotify watcher + 300ms per-file channel debouncer
+│   ├── mcp/               # Official Go MCP SDK stdio server, readiness barrier & 5 typed agent tools
+│   └── eval/              # IR metrics (Recall@K, MRR@10, nDCG@10), AST vs naive ablations & HNSW profiler
 └── .github/workflows/     # Automated CI running go vet & go test -race on Linux and Windows
 ```
 
@@ -204,8 +238,8 @@ go test -race ./...
 - [x] Scratch-built Okapi BM25 + multi-layer HNSW + Reciprocal Rank Fusion
 - [x] Crash-safe binary persistence (`.heuresis/index.bin`) + live debounced `fsnotify` watcher
 - [x] Single-binary CLI (`setup`, `index`, `search`, `watch`, `stats`)
-- [ ] Native `stdio` MCP server (`heuresis serve-mcp`) for AI coding agents (Antigravity, Claude Code, Cursor)
-- [ ] Evaluation & benchmark suite (Recall@5, MRR@10, HNSW latency & memory profiles)
+- [x] Native `stdio` MCP server (`heuresis serve-mcp`) for AI coding agents (Antigravity, Claude Code, Cursor)
+- [x] Evaluation & benchmark suite (Recall@5, MRR@10, nDCG@10, AST vs naive ablations, HNSW latency & memory profiles)
 
 ---
 
