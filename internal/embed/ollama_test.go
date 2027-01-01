@@ -235,3 +235,49 @@ func dot(a, b []float32) float32 {
 	}
 	return s
 }
+
+func TestOllamaClientQwen3QueryInstructionFormatting(t *testing.T) {
+	var gotInputs []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		gotInputs = append(gotInputs, req.Input...)
+		vecs := make([][]float32, len(req.Input))
+		for i := range req.Input {
+			vecs[i] = []float32{1, 0}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"embeddings": vecs})
+	}))
+	defer srv.Close()
+
+	qwen := embed.NewOllamaClient(embed.OllamaOptions{BaseURL: srv.URL, Model: "qwen3-embedding:0.6b"})
+	if _, err := qwen.EmbedOne(context.Background(), "debounce file saves"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := qwen.Embed(context.Background(), []string{"func rawDoc() {}"}); err != nil {
+		t.Fatal(err)
+	}
+
+	nomic := embed.NewOllamaClient(embed.OllamaOptions{BaseURL: srv.URL, Model: "nomic-embed-text"})
+	if _, err := nomic.EmbedOne(context.Background(), "debounce file saves"); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(gotInputs) != 3 {
+		t.Fatalf("expected 3 inputs, got %d", len(gotInputs))
+	}
+	if gotInputs[0] != "Instruct: Given a code search query, retrieve relevant code implementations\nQuery: debounce file saves" {
+		t.Fatalf("qwen3 query was not instruction-formatted: %q", gotInputs[0])
+	}
+	if gotInputs[1] != "func rawDoc() {}" {
+		t.Fatalf("qwen3 document batch should remain unprefixed, got %q", gotInputs[1])
+	}
+	if gotInputs[2] != "debounce file saves" {
+		t.Fatalf("non-qwen model query should remain unprefixed, got %q", gotInputs[2])
+	}
+}

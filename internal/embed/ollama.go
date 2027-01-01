@@ -126,10 +126,9 @@ func (c *OllamaClient) Available(ctx context.Context) bool {
 	return resp.StatusCode == http.StatusOK
 }
 
-// now implementing the embedder interface.
-// EmbedOne encodes a single text string into a normalized float32 vector.
+// EmbedOne encodes a single search query into a normalized float32 vector.
 func (c *OllamaClient) EmbedOne(ctx context.Context, text string) ([]float32, error) {
-	vecs, err := c.Embed(ctx, []string{text})
+	vecs, err := c.Embed(ctx, []string{formatQueryForModel(c.model, text)})
 	if err != nil {
 		return nil, err
 	}
@@ -137,6 +136,18 @@ func (c *OllamaClient) EmbedOne(ctx context.Context, text string) ([]float32, er
 		return nil, fmt.Errorf("%w: empty embedding response", ErrOllamaUnavailable)
 	}
 	return vecs[0], nil
+}
+
+// formatQueryForModel prepends the asymmetric retrieval instruction expected by Qwen3 embedding models.
+func formatQueryForModel(model, query string) string {
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" {
+		return query
+	}
+	if strings.Contains(strings.ToLower(model), "qwen3-embedding") && !strings.HasPrefix(trimmed, "Instruct:") {
+		return "Instruct: Given a code search query, retrieve relevant code implementations\nQuery: " + trimmed
+	}
+	return query
 }
 
 // Embed splits texts into fixed-size batches, calls POST /api/embed, and L2-normalizes each vector.
